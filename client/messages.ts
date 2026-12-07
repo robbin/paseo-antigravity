@@ -34,6 +34,23 @@ export const messages = defineTranslations({
       disabledToast: "SSE stall auto-recovery disabled.",
       footerNote:
         "Stored on the selected daemon host and applied live. Turning this off immediately stops pending backoff continuations.",
+      crashSectionTitle: "ACP process crash auto-recovery",
+      crashEnableLabel: "Auto-reconnect after unexpected CLI exit",
+      crashEnableHint:
+        "Off by default. When enabled, if an active turn is interrupted by an unexpected agy acp process exit (such as exit code 1 or pipe closure), automatically reopens the same native session via session/load and sends a deduplicated continuation prompt. Sign-in, protocol, startup, and user-stopped errors are never retried.",
+      crashRetriesLabel: "Maximum reconnect attempts",
+      crashRetriesHint:
+        "Range {{min}}–{{max}} (default {{defaultValue}}). Permits up to this many automatic reconnects per user round with exponential backoff (2s → 4s → 8s).",
+      crashActionsLabel: "Apply parameters",
+      crashActionsHint:
+        "Changes take effect immediately for active and new sessions without reloading the plugin.",
+      crashResetParamsButton: "Reset default (3 attempts)",
+      crashSavedToast: "ACP crash recovery settings saved.",
+      crashResetToast: "Restored default crash recovery limit (3 attempts).",
+      crashEnabledToast: "ACP crash auto-recovery enabled.",
+      crashDisabledToast: "ACP crash auto-recovery disabled.",
+      crashFooterNote:
+        "Stored on the selected daemon host and applied live. Original user prompts are never resent; turning this off immediately cancels pending backoff reconnects.",
       loadErrorTitle: "Failed to load settings",
       invalidTitle: "Saved settings are invalid",
       invalidHint:
@@ -99,6 +116,22 @@ export const messages = defineTranslations({
       disabledToast: "已关闭 SSE 静默自动恢复。",
       footerNote:
         "配置保存在当前守护进程主机并实时生效；关闭开关后会立即取消等待退避中的自动续接。",
+      crashSectionTitle: "ACP 进程意外退出自动恢复",
+      crashEnableLabel: "CLI 异常退出后自动重连并续接",
+      crashEnableHint:
+        "默认关闭。开启后，当活跃轮次因 agy acp 子进程意外退出（如 exit code 1 或管道异常关闭）中断时，自动通过 session/load 重新加载同一会话并发送防重续接指令。登录鉴权、协议解析、启动期失败及用户主动停止不会触发自动重连。",
+      crashRetriesLabel: "最大自动重连次数",
+      crashRetriesHint:
+        "范围 {{min}}–{{max}} 次（默认 {{defaultValue}} 次）。每条用户消息按指数退避（2 秒 → 4 秒 → 8 秒）最多自动重连该次数。",
+      crashActionsLabel: "应用参数",
+      crashActionsHint: "保存后立即对当前与新建会话生效，无需重载插件。",
+      crashResetParamsButton: "恢复默认参数（3 次）",
+      crashSavedToast: "ACP 进程崩溃恢复设置已保存。",
+      crashResetToast: "已恢复默认自动重连次数（3 次）。",
+      crashEnabledToast: "已开启 ACP 进程意外退出自动恢复。",
+      crashDisabledToast: "已关闭 ACP 进程意外退出自动恢复。",
+      crashFooterNote:
+        "配置保存在当前守护进程主机并实时生效。绝不盲目重发原始用户消息；关闭开关后会立即取消等待退避中的自动重连。",
       loadErrorTitle: "加载设置失败",
       invalidTitle: "已保存的设置无效",
       invalidHint:

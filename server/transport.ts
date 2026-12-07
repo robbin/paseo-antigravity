@@ -24,6 +24,22 @@ export interface Context {
    */
   metaTools?: "proxy" | "upstream";
 }
+export type FailureKind =
+  | "process-exit"
+  | "pipe"
+  | "auth"
+  | "protocol"
+  | "spawn"
+  | "watchdog"
+  | "other";
+
+export interface FailureInfo {
+  message: string;
+  kind: FailureKind;
+  code?: number | null;
+  signal?: NodeJS.Signals | null;
+}
+
 export interface OwnedTransport {
   stream: AcpStream;
   close(): Promise<void>;
@@ -33,24 +49,34 @@ export interface OwnedTransport {
   readonly usable: boolean;
 }
 const MAX_FRAME = 16 * 1024 * 1024;
+class ParseError extends Error {
+  constructor(
+    message: string,
+    readonly kind: "auth" | "protocol",
+  ) {
+    super(message);
+  }
+}
 function parse(line: string): AcpStreamMessage {
   if (
     line.startsWith("Open the following link to authenticate") ||
     line.startsWith("https://accounts.google.com/")
   )
-    throw new Error(
+    throw new ParseError(
       "Official CLI requires sign-in. Sign in with agy in a terminal on this host; the plugin does not collect authorization codes.",
+      "auth",
     );
   let v: unknown;
   try {
     v = JSON.parse(line);
   } catch {
-    throw new Error(
+    throw new ParseError(
       "Antigravity stdout returned non-ACP data. Check the CLI version and sign-in state.",
+      "protocol",
     );
   }
   if (!v || typeof v !== "object" || !("jsonrpc" in v) || v.jsonrpc !== "2.0")
-    throw new Error("Invalid ACP message.");
+    throw new ParseError("Invalid ACP message.", "protocol");
   if (
     "method" in v &&
     v.method === "session/request_permission" &&
@@ -69,7 +95,7 @@ export function createTransport(
   context: Context,
   hint: (message: string) => void,
   limits: Limits = defaults,
-  onFailure: (message: string) => void = () => {},
+  onFailure: (message: string, info?: FailureInfo) => void = () => {},
   onStall: (turnId: string) => void = () => {},
   stallConfig?: () => StallWatchConfig,
 ): OwnedTransport {
@@ -149,10 +175,14 @@ export function createTransport(
   let ending: Promise<void> | undefined;
   const decoder = new StringDecoder("utf8");
   let buffer = "";
-  const recordFailure = (message: string) => {
+  const recordFailure = (
+    message: string,
+    kind: FailureKind = "other",
+    meta?: { code?: number | null; signal?: NodeJS.Signals | null },
+  ) => {
     if (!failure) {
       failure = message;
-      onFailure(message);
+      onFailure(message, { message, kind, ...meta });
     }
   };
   const close = (): Promise<void> =>
@@ -188,9 +218,9 @@ export function createTransport(
         sentinel?.destroy();
       }
     })().finally(finish));
-  const fail = (message: string) => {
+  const fail = (message: string, kind: FailureKind = "other") => {
     if (closed) return;
-    recordFailure(message);
+    recordFailure(message, kind);
     closed = true;
     controller.error(new Error(message));
     void close();
@@ -243,11 +273,16 @@ export function createTransport(
             : "";
         recordFailure(
           `Antigravity CLI closed output or exited${detail}. Refresh the session to continue; the message was not resent.`,
+          "process-exit",
+          exitInfo ? { code: exitInfo.code, signal: exitInfo.signal } : undefined,
         );
         // close() preserves queued replies; error() would discard them.
         void close();
       } catch (e) {
-        fail(e instanceof Error ? e.message : "ACP trailing frame error.");
+        fail(
+          e instanceof Error ? e.message : "ACP trailing frame error.",
+          e instanceof ParseError ? e.kind : "protocol",
+        );
       }
     })());
   const drainThenClose = () => {
@@ -278,7 +313,7 @@ export function createTransport(
       watch.resume(now, lastTick);
     lastTick = now;
     const result = watch.check(now);
-    if (result.failure) fail(result.failure);
+    if (result.failure) fail(result.failure, "watchdog");
     else if (result.stall && !closed && !failure && !ending) onStall(result.stall);
   }, interval);
   timer.unref();
@@ -361,13 +396,13 @@ export function createTransport(
             stdin.write(JSON.stringify(frame) + "\n", error => {
               if (settled) return;
               if (error && !closed) {
-                recordFailure("Antigravity stdin pipe closed.");
+                recordFailure("Antigravity stdin pipe closed.", "pipe");
                 drainThenClose();
               }
               complete(error);
             });
           } catch {
-            recordFailure("Failed to write to Antigravity stdin pipe.");
+            recordFailure("Failed to write to Antigravity stdin pipe.", "pipe");
             drainThenClose();
             complete(new Error("write failed"));
           }
@@ -378,15 +413,15 @@ export function createTransport(
     }),
   };
   child.once("error", () =>
-    fail("Failed to start official agy; check Paseo's executable path."),
+    fail("Failed to start official agy; check Paseo's executable path.", "spawn"),
   );
   stdin.on("error", () => {
     if (!closed) {
-      recordFailure("Antigravity stdin pipe closed.");
+      recordFailure("Antigravity stdin pipe closed.", "pipe");
       drainThenClose();
     }
   });
-  stdout.on("error", () => fail("Failed to read from Antigravity stdout pipe."));
+  stdout.on("error", () => fail("Failed to read from Antigravity stdout pipe.", "pipe"));
   stderr.resume();
   stdout.on("data", (chunk: Buffer) => {
     if (closed) return;
@@ -396,15 +431,18 @@ export function createTransport(
       if (controller.desiredSize !== null && controller.desiredSize <= 0)
         stdout.pause();
     } catch (e) {
-      fail(e instanceof Error ? e.message : "ACP protocol error.");
+      fail(
+        e instanceof Error ? e.message : "ACP protocol error.",
+        e instanceof ParseError ? e.kind : "protocol",
+      );
     }
   });
   stdout.once("end", endOutput);
   child.once("exit", (code, signal) => {
     exitInfo = { code, signal };
     // The Windows helper reports what a direct spawn would have raised itself.
-    if (win && code === JOB_START_FAILED) fail("Failed to start official agy; check Paseo's executable path.");
-    if (win && code === JOB_SETUP_FAILED) fail("Could not create a Windows Job Object; the CLI process tree cannot be managed.");
+    if (win && code === JOB_START_FAILED) fail("Failed to start official agy; check Paseo's executable path.", "spawn");
+    if (win && code === JOB_SETUP_FAILED) fail("Could not create a Windows Job Object; the CLI process tree cannot be managed.", "spawn");
     exited();
     if (stdout.readableEnded) void endOutput();
     else drainThenClose();

@@ -1,10 +1,13 @@
 import type { PluginSettings, PluginSettingsState } from "@getpaseo/plugin/server";
 import {
+  CRASH_RECOVERY_DEFAULTS,
   MCP_LAZY_PROXY_DEFAULTS,
   STALL_RECOVERY_DEFAULTS,
+  type CrashRecoverySettings,
   type McpLazyProxySettings,
   type StallRecoverySettings,
   type UsageQuotaSettings,
+  type crashRecoverySettingsSchema,
   type mcpLazyProxySettingsSchema,
   type stallRecoverySettingsSchema,
   type usageQuotaSettingsSchema,
@@ -12,6 +15,8 @@ import {
 
 export type StallRecoverySettingsHandle = PluginSettings<typeof stallRecoverySettingsSchema>;
 export type StallRecoverySettingsState = PluginSettingsState<typeof stallRecoverySettingsSchema>;
+export type CrashRecoverySettingsHandle = PluginSettings<typeof crashRecoverySettingsSchema>;
+export type CrashRecoverySettingsState = PluginSettingsState<typeof crashRecoverySettingsSchema>;
 export type UsageQuotaSettingsHandle = PluginSettings<typeof usageQuotaSettingsSchema>;
 export type UsageQuotaSettingsState = PluginSettingsState<typeof usageQuotaSettingsSchema>;
 
@@ -27,6 +32,13 @@ export interface RecoverySettingsStore {
   get(): StallRecoverySettings;
   ready(): Promise<StallRecoverySettings>;
   onChange(listener: (values: StallRecoverySettings) => void): () => void;
+  dispose(): void;
+}
+
+export interface CrashRecoverySettingsStore {
+  get(): CrashRecoverySettings;
+  ready(): Promise<CrashRecoverySettings>;
+  onChange(listener: (values: CrashRecoverySettings) => void): () => void;
   dispose(): void;
 }
 
@@ -78,6 +90,81 @@ export function createRecoverySettingsStore(
       maxContinuations: next.maxContinuations,
     };
     if (sameSettings(current, copy)) return;
+    current = copy;
+    notify(current);
+  };
+
+  const unsubscribe = handle.subscribe((state) => {
+    if (disposed || state.status !== "ready") return;
+    receivedUpdate = true;
+    apply(state.values);
+  });
+
+  const initialRead = Promise.resolve()
+    .then(() => handle.read())
+    .then((state) => {
+      if (!disposed && !receivedUpdate && state.status === "ready") {
+        apply(state.values);
+      }
+      return current;
+    })
+    .catch(() => current);
+
+  return {
+    get() {
+      return current;
+    },
+    ready() {
+      return initialRead;
+    },
+    onChange(listener) {
+      if (disposed) return () => {};
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      listeners.clear();
+      try {
+        void unsubscribe();
+      } catch {
+        // Ignore cleanup failures during plugin teardown.
+      }
+    },
+  };
+}
+
+function sameCrashSettings(a: CrashRecoverySettings, b: CrashRecoverySettings): boolean {
+  return a.enabled === b.enabled && a.maxRetries === b.maxRetries;
+}
+
+export function createCrashRecoverySettingsStore(
+  handle: CrashRecoverySettingsHandle,
+): CrashRecoverySettingsStore {
+  let current: CrashRecoverySettings = { ...CRASH_RECOVERY_DEFAULTS };
+  let disposed = false;
+  let receivedUpdate = false;
+  const listeners = new Set<(values: CrashRecoverySettings) => void>();
+
+  const notify = (next: CrashRecoverySettings) => {
+    for (const listener of [...listeners]) {
+      try {
+        listener(next);
+      } catch {
+        // Isolate subscriber errors so one connection cannot break others.
+      }
+    }
+  };
+
+  const apply = (next: CrashRecoverySettings) => {
+    const copy: CrashRecoverySettings = {
+      enabled: next.enabled,
+      maxRetries: next.maxRetries,
+    };
+    if (sameCrashSettings(current, copy)) return;
     current = copy;
     notify(current);
   };
