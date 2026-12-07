@@ -36,6 +36,7 @@ export type FailureKind =
 export interface FailureInfo {
   message: string;
   kind: FailureKind;
+  hadPendingApprovals: boolean;
   code?: number | null;
   signal?: NodeJS.Signals | null;
 }
@@ -182,7 +183,7 @@ export function createTransport(
   ) => {
     if (!failure) {
       failure = message;
-      onFailure(message, { message, kind, ...meta });
+      onFailure(message, { message, kind, hadPendingApprovals: watch.hasPendingApprovals(), ...meta });
     }
   };
   const close = (): Promise<void> =>
@@ -372,8 +373,9 @@ export function createTransport(
       write(frame) {
         if (closed) throw new Error(failure ?? "Antigravity connection is closed.");
         loadBoundary.outgoing(frame);
-        watch.observe("out", frame, Date.now());
-        const seq = watch.activity.writeStart("method" in frame ? frame.method : undefined, Date.now());
+        const method = "method" in frame ? frame.method : undefined;
+        if (method !== undefined) watch.observe("out", frame, Date.now());
+        const seq = watch.activity.writeStart(method, Date.now());
         const cancelWritten = "method" in frame && frame.method === "session/cancel" &&
           "params" in frame && frame.params && typeof frame.params === "object" &&
           "sessionId" in frame.params && typeof frame.params.sessionId === "string"
@@ -387,7 +389,11 @@ export function createTransport(
             watch.activity.writeEnd(seq, !error, Date.now());
             // A successful local write is not a CLI acknowledgement, but prevents
             // a premature SDK request.completed from hiding a blocked write queue.
-            if (!error && !closed) cancelWritten?.();
+            if (!error && !closed) {
+              // A failed write must leave the human response pending at the failure boundary.
+              if (method === undefined) watch.observe("out", frame, Date.now());
+              cancelWritten?.();
+            }
             if (error) reject(new Error(failure ?? "Antigravity connection is closed."));
             else resolve();
           };

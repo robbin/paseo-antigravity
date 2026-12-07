@@ -28,6 +28,7 @@ A reconnect is attempted **only** when all of the following hold:
 3. The session has a recorded `persistence` handle (`nativeSessionId` from either the initial `session.open` or `session.opened` / `session.persistence`), so reopening always calls `session/load` on the same conversation rather than starting an empty session.
 4. The transport failure is structurally classified as an unexpected process exit or broken pipe (`kind: "process-exit" | "pipe"`). Sign-in (`auth`), protocol/frame (`protocol`), startup/spawn (`spawn`), and watchdog (`watchdog`) failures are never retried.
 5. The user did not issue `session.interrupt` (Stop) or `session.close`.
+6. At transport failure, no tool permission (`session/request_permission`) or interactive question (`elicitation/create`) awaited a response. If one did, Paseo surfaces the failure for manual recovery.
 
 ## Lifecycle and race handling
 
@@ -35,10 +36,10 @@ A reconnect is attempted **only** when all of the following hold:
 | --- | --- |
 | Capture crash | Intercept `session.runtime_failed` and rewrite the crashed turn's `session.turn(failed)` to `session.turn(canceled)` so Paseo clears active turn / pending permissions without spurious error pushes or `[System Error] Refresh...` messages. Invalidate any in-flight SSE stall chain on the same session to avoid duplicate notices. |
 | Backoff | Schedule reconnect via exponential backoff (`2s → 4s → 8s`). Consume retry allowance before scheduling; never refund. |
-| Close stale & reopen | Send internal `session.close` (suppressing internal `session.closed` / `request.completed`), then send internal `session.open` with `history: "skip"`, saved `persistence`, and the latest committed `model` / `mode` / `thinkingOption` / `providerOptions` (reusing MCP lazy proxy setup when enabled). Suppress internal `session.opened`, `session.ready`, `session.config`, `session.commands`, and any replay `timeline.item`. |
-| Deduplicated continuation | After `session.ready`, send an internal `session.prompt` with an explicit anti-duplication instruction. Original user prompts, attachments, and commands are never replayed. |
+| Close stale & reopen | Send internal `session.close` (suppressing internal `session.closed` / `request.completed`), then send internal `session.open` with `history: "skip"`, saved `persistence`, and the latest committed `model` / `mode` / `thinkingOption` / provider options (using the current configuration snapshot, including cleared values, and reusing MCP lazy proxy setup when enabled). Suppress internal `session.opened`, `session.ready`, `session.config`, `session.commands`, and any replay `timeline.item`. |
+| Deduplicated continuation | After `session.ready`, send an internal `session.prompt` with an explicit anti-duplication instruction. The original prompt, attachments, and commands are never replayed. The continuation asks before repeating uncertain work. An automatic crash continuation is excluded from SSE stall auto-recovery, which can apply again on the next user-initiated turn. |
 | Reopen failure / exhaustion | If reopening fails or retries are exhausted (`N/N`), emit a clear notice and surface `session.runtime_failed` so Paseo never holds a dangling dead session. |
-| Concurrent host input | `session.interrupt` during backoff cancels reconnect and surfaces `session.runtime_failed`. A new user `session.prompt` during backoff skips backoff and automatic continuation, immediately reconnects the session, and runs the user's message on the fresh process. `session.close` during in-flight reconnect settles cleanly without leaking a process. |
+| Concurrent host input | `session.interrupt` during backoff cancels reconnect and surfaces `session.runtime_failed`. A new user `session.prompt` during backoff skips backoff and automatic continuation, immediately reconnects the session, and runs the user's message on the fresh process. `session.close` during in-flight reconnect settles cleanly. Stop-capability queries wait for reconnect to settle, and late answers for the crashed process are dropped. |
 
 ## Observability and log hygiene
 

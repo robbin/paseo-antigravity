@@ -564,11 +564,10 @@ export function provider(
             ? input.requestId : undefined;
           const target = mcpProxyTarget(input);
           if (input.type === "session.open") {
-            // The SDK registers a session only when its open has finished, and until then it
-            // admits a second open of the same ID. A proxied session must have one runtime,
-            // so its ID is taken from the moment its open is received.
-            const opens = [...requests.values()].filter(r => r.open && r.sessionId === input.sessionId);
-            if (opens.some(r => r.open === "proxied") || (target && opens.length))
+            // The SDK reserves the session ID only when its open has finished.
+            // Keep a single owner while opening or replacing its runtime.
+            const pendingOpen = [...requests.values()].some(r => r.open && r.sessionId === input.sessionId);
+            if (pendingOpen || (!automatic && crashRecovery.isRecovering(input.sessionId)))
               return Promise.reject(new Error(`Session already exists: ${input.sessionId}`));
           }
           const gatedSession = "sessionId" in input ? input.sessionId : undefined;
@@ -618,7 +617,8 @@ export function provider(
               stops.set(stopId, stopEntry);
             }
           }
-          const rollbackStop = () => {
+          const rollbackAdmission = () => {
+            if (!automatic && input.type === "session.open") crashRecovery.hostOpenFailed(input.requestId);
             if (requestId !== undefined && requests.get(requestId) === reservation)
               requests.delete(requestId);
             if (stopId !== undefined && stops.get(stopId) === stopEntry) settleStop(stopId, "rejected");
@@ -685,18 +685,18 @@ export function provider(
               }).catch(error => {
                 admit();
                 if (reservation.proxy && !reservation.proxyOwned) void releaseProxy(reservation.proxy);
-                rollbackStop();
+                rollbackAdmission();
                 throw error;
               });
             }
             return scope.run({ ...context, request: reservation }, () => core.send(input)).catch(error => {
               if (replacement) forgetReplacement(replacement.sessionId, replacement.id);
-              rollbackStop();
+              rollbackAdmission();
               throw error;
             });
           } catch (error) {
             if (replacement) forgetReplacement(replacement.sessionId, replacement.id);
-            rollbackStop();
+            rollbackAdmission();
             return Promise.reject(error);
           }
         },

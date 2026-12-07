@@ -58,8 +58,6 @@ interface ActiveRecovery {
   signal?: NodeJS.Signals | null;
   phase: "backoff" | "closing" | "opening";
   timer?: ReturnType<typeof setTimeout>;
-  closeRequestId?: string;
-  openRequestId?: string;
   skipAutoPrompt: boolean;
   continuationDisabled: boolean;
   turnCanceledEmitted: boolean;
@@ -71,11 +69,8 @@ interface ActiveRecovery {
 
 interface SessionRecord {
   openInput: SessionOpen;
+  generation: symbol;
   persistence?: ProviderPersistence;
-  model?: string;
-  mode?: string;
-  thinkingOption?: string;
-  providerOptions?: Readonly<Record<string, unknown>>;
   activeTurnId?: string;
   reconnectedTurnId?: string;
   outputSeen: boolean;
@@ -104,11 +99,17 @@ function isRecoverableFailure(info?: FailureInfo): boolean {
  */
 export class CrashRecovery {
   private sessions = new Map<string, SessionRecord>();
+  private hostOpens = new Map<string, string>();
+  // Keep ownership until the SDK settles each request, even if its session is gone.
   private internalCloses = new Map<string, { sessionId: string; recovery: ActiveRecovery }>();
   private internalOpens = new Map<string, { sessionId: string; recovery: ActiveRecovery }>();
-  private orphanInternalRequests = new Set<string>();
   private closingSessions = new Set<string>();
-  private promptRequests = new Map<string, { sessionId: string; attempt: number; maxRetries: number }>();
+  private promptRequests = new Map<string, {
+    sessionId: string;
+    generation: symbol;
+    attempt: number;
+    maxRetries: number;
+  }>();
   private nextRecoveryId = 1;
   private readonly defaultEnabled: boolean;
   private readonly defaultMaxRetries: number;
@@ -222,14 +223,13 @@ export class CrashRecovery {
     if (!("sessionId" in input)) return { kind: "pass" };
     const sessionId = input.sessionId;
     if (input.type === "session.open") {
-      this.clearSession(sessionId);
+      // An admission rejection for a duplicate open must preserve the live record.
+      if (this.sessions.has(sessionId)) return { kind: "pass" };
+      this.hostOpens.set(input.requestId, sessionId);
       this.sessions.set(sessionId, {
         openInput: input,
+        generation: Symbol(),
         persistence: input.persistence,
-        model: input.config.model,
-        mode: input.config.mode,
-        thinkingOption: input.config.thinkingOption,
-        providerOptions: input.config.providerOptions,
         outputSeen: false,
         attempts: 0,
         exhaustedNotified: false,
@@ -305,6 +305,11 @@ export class CrashRecovery {
       return { kind: "wait", gate: recovery.gate };
     }
 
+    if (record.recovery && input.type === "session.permission") return { kind: "handled" };
+    if (record.recovery && input.type === "session.can_stop_runtime") {
+      return { kind: "wait", gate: record.recovery.gate };
+    }
+
     if (input.type === "session.configure") {
       const recovery = record.recovery;
       if (!recovery) return { kind: "pass" };
@@ -321,36 +326,34 @@ export class CrashRecovery {
     return { kind: "pass" };
   }
 
+  hostOpenFailed(requestId: string) {
+    const sessionId = this.hostOpens.get(requestId);
+    if (sessionId === undefined) return;
+    this.clearSession(sessionId);
+  }
+
   /**
    * Observe SDK events and decide whether to pass, suppress, or rewrite them.
    * Must run before public listeners receive the event.
    */
   event(event: ProviderEvent, failureInfo?: FailureInfo): CrashEventDecision {
     if (event.type === "request.completed" || event.type === "request.failed") {
-      if (this.orphanInternalRequests.delete(event.requestId)) {
-        return { kind: "suppress" };
-      }
       const closeReq = this.internalCloses.get(event.requestId);
       if (closeReq) {
         this.internalCloses.delete(event.requestId);
         const { sessionId, recovery } = closeReq;
+        this.closingSessions.delete(sessionId);
         const record = this.sessions.get(sessionId);
-        if (record?.recovery === recovery) {
-          recovery.closeRequestId = undefined;
-          this.startReopen(sessionId, record, recovery);
-        }
+        if (record?.recovery === recovery) this.startReopen(sessionId, record, recovery);
         return { kind: "suppress" };
       }
       const openReq = this.internalOpens.get(event.requestId);
       if (openReq) {
-        this.internalOpens.delete(event.requestId);
-        const { sessionId, recovery } = openReq;
-        const record = this.sessions.get(sessionId);
-        if (record?.recovery === recovery && event.type === "request.failed") {
-          recovery.openRequestId = undefined;
-          if (recovery.hostCloseRequestId) {
-            this.completeHostClose(sessionId, recovery, recovery.hostCloseRequestId);
-          } else {
+        if (event.type === "request.failed") {
+          this.internalOpens.delete(event.requestId);
+          const { sessionId, recovery } = openReq;
+          const record = this.sessions.get(sessionId);
+          if (record?.recovery === recovery) {
             this.failRecovery(
               sessionId,
               record,
@@ -362,6 +365,7 @@ export class CrashRecovery {
         }
         return { kind: "suppress" };
       }
+      if (event.type === "request.failed") this.hostOpenFailed(event.requestId);
       return { kind: "pass" };
     }
 
@@ -377,16 +381,49 @@ export class CrashRecovery {
     }
 
     const record = this.sessions.get(sessionId);
+    if ((event.type === "session.opened" || event.type === "session.ready") &&
+        event.requestId !== undefined) {
+      const request = this.internalOpens.get(event.requestId);
+      if (request?.sessionId === sessionId) {
+        if (event.type === "session.ready") this.internalOpens.delete(event.requestId);
+        if (record?.recovery === request.recovery) {
+          if (event.type === "session.opened" && event.persistence) record.persistence = event.persistence;
+          if (event.type === "session.ready") this.finishReopen(sessionId, record, request.recovery);
+        }
+        return { kind: "suppress" };
+      }
+      if (event.type === "session.ready" && this.hostOpens.get(event.requestId) === sessionId) {
+        this.hostOpens.delete(event.requestId);
+      }
+    }
+
+    if (event.type === "session.prompt_result") {
+      const pending = this.promptRequests.get(event.clientMessageId);
+      if (pending?.sessionId !== sessionId) return { kind: "pass" };
+      this.promptRequests.delete(event.clientMessageId);
+      if (record?.generation !== pending.generation) return { kind: "suppress" };
+      if (event.result.type === "turn") {
+        record.reconnectedTurnId = event.result.turnId;
+        record.activeTurnId = event.result.turnId;
+        record.outputSeen = false;
+      } else {
+        this.log(sessionId, "prompt-failed", {
+          attempt: pending.attempt,
+          maxRetries: pending.maxRetries,
+        });
+        this.notice(
+          sessionId,
+          "aborted",
+          "Session reconnected after CLI exit, but automatic continuation could not start. Check the current state and continue manually.",
+        );
+      }
+      return { kind: "suppress" };
+    }
+
     if (!record) return { kind: "pass" };
 
     if (event.type === "session.opened") {
       if (event.persistence) record.persistence = event.persistence;
-      if (
-        (record.recovery?.openRequestId && event.requestId === record.recovery.openRequestId) ||
-        (typeof event.requestId === "string" && this.orphanInternalRequests.has(event.requestId))
-      ) {
-        return { kind: "suppress" };
-      }
       return { kind: "pass" };
     }
 
@@ -396,34 +433,28 @@ export class CrashRecovery {
     }
 
     if (event.type === "session.config") {
-      if (event.config.model !== undefined) record.model = event.config.model;
-      if (event.config.mode !== undefined) record.mode = event.config.mode;
-      if (event.config.thinkingOption !== undefined) {
-        record.thinkingOption = event.config.thinkingOption;
-      }
-      if (event.config.providerOptions !== undefined) {
-        record.providerOptions = event.config.providerOptions;
-      }
+      const { model, mode, thinkingOption, providerOptions, settings } = event.config;
+      const options = providerOptions ?? Object.fromEntries(
+        (settings ?? []).map(({ id, value }) => [id, value]),
+      );
+      record.openInput = {
+        ...record.openInput,
+        config: {
+          ...record.openInput.config,
+          model,
+          mode,
+          thinkingOption,
+          providerOptions: options,
+          // The pinned ACP adapter reads settings. Null leaves the runtime's default in place.
+          settings: Object.fromEntries(Object.entries(options).filter(([, value]) => value !== null)),
+        },
+      };
       if (record.recovery?.phase === "opening") return { kind: "suppress" };
       return { kind: "pass" };
     }
 
     if (event.type === "session.commands") {
       if (record.recovery?.phase === "opening") return { kind: "suppress" };
-      return { kind: "pass" };
-    }
-
-    if (event.type === "session.ready") {
-      if (typeof event.requestId === "string" && this.orphanInternalRequests.delete(event.requestId)) {
-        return { kind: "suppress" };
-      }
-      const recovery = record.recovery;
-      if (recovery?.openRequestId && event.requestId === recovery.openRequestId) {
-        this.internalOpens.delete(recovery.openRequestId);
-        recovery.openRequestId = undefined;
-        this.finishReopen(sessionId, record, recovery);
-        return { kind: "suppress" };
-      }
       return { kind: "pass" };
     }
 
@@ -447,30 +478,6 @@ export class CrashRecovery {
             "info",
           );
         }
-      }
-      return { kind: "pass" };
-    }
-
-    if (event.type === "session.prompt_result") {
-      const pending = this.promptRequests.get(event.clientMessageId);
-      if (pending && pending.sessionId === sessionId) {
-        this.promptRequests.delete(event.clientMessageId);
-        if (event.result.type === "turn") {
-          record.reconnectedTurnId = event.result.turnId;
-          record.activeTurnId = event.result.turnId;
-          record.outputSeen = false;
-        } else {
-          this.log(sessionId, "prompt-failed", {
-            attempt: pending.attempt,
-            maxRetries: pending.maxRetries,
-          });
-          this.notice(
-            sessionId,
-            "aborted",
-            "Session reconnected after CLI exit, but automatic continuation could not start. Check the current state and continue manually.",
-          );
-        }
-        return { kind: "suppress" };
       }
       return { kind: "pass" };
     }
@@ -580,7 +587,7 @@ export class CrashRecovery {
     if (!cfg.enabled) return undefined;
     if (record.userStopped) return undefined;
     if (!record.persistence) return undefined;
-    if (!isRecoverableFailure(failureInfo)) return undefined;
+    if (!isRecoverableFailure(failureInfo) || failureInfo?.hadPendingApprovals) return undefined;
 
     if (record.attempts >= cfg.maxRetries) {
       if (!record.exhaustedNotified) {
@@ -684,7 +691,6 @@ export class CrashRecovery {
     if (record.recovery !== recovery) return;
     recovery.phase = "closing";
     const closeRequestId = `antigravity-crash-close:${randomUUID()}`;
-    recovery.closeRequestId = closeRequestId;
     this.internalCloses.set(closeRequestId, { sessionId, recovery });
     this.closingSessions.add(sessionId);
     this.log(sessionId, "closing-stale", {
@@ -698,7 +704,6 @@ export class CrashRecovery {
         this.internalCloses.delete(closeRequestId);
         this.closingSessions.delete(sessionId);
         if (this.sessions.get(sessionId) === record && record.recovery === recovery) {
-          recovery.closeRequestId = undefined;
           // Old session may already have been retired by SDK; still attempt reopen.
           this.startReopen(sessionId, record, recovery);
         }
@@ -714,12 +719,11 @@ export class CrashRecovery {
     if (recovery.hostCloseRequestId) {
       // Host requested session.close while we were closing the crashed runtime.
       // The crashed runtime is now closed; complete the host close without spawning a new process.
-      this.completeHostClose(sessionId, recovery, recovery.hostCloseRequestId);
+      this.completeHostClose(sessionId, recovery.hostCloseRequestId);
       return;
     }
     recovery.phase = "opening";
     const openRequestId = `antigravity-crash-open:${randomUUID()}`;
-    recovery.openRequestId = openRequestId;
     this.internalOpens.set(openRequestId, { sessionId, recovery });
 
     const reopenInput: SessionOpen = {
@@ -727,15 +731,6 @@ export class CrashRecovery {
       requestId: openRequestId,
       history: "skip",
       persistence: record.persistence,
-      config: {
-        ...record.openInput.config,
-        ...(record.model !== undefined ? { model: record.model } : {}),
-        ...(record.mode !== undefined ? { mode: record.mode } : {}),
-        ...(record.thinkingOption !== undefined ? { thinkingOption: record.thinkingOption } : {}),
-        ...(record.providerOptions !== undefined
-          ? { providerOptions: record.providerOptions }
-          : {}),
-      },
     };
 
     this.log(sessionId, "reopening", {
@@ -746,7 +741,6 @@ export class CrashRecovery {
     void this.ports.send(reopenInput).catch((error: unknown) => {
       this.internalOpens.delete(openRequestId);
       if (this.sessions.get(sessionId) === record && record.recovery === recovery) {
-        recovery.openRequestId = undefined;
         const msg = error instanceof Error ? error.message : recovery.failureMessage;
         this.failRecovery(sessionId, record, recovery, "reopen-rejected", msg);
       }
@@ -813,6 +807,7 @@ export class CrashRecovery {
     const messageId = `antigravity-crash-continuation:${randomUUID()}`;
     this.promptRequests.set(messageId, {
       sessionId,
+      generation: record.generation,
       attempt: recovery.attempt,
       maxRetries: recovery.maxRetries,
     });
@@ -888,23 +883,8 @@ export class CrashRecovery {
 
   private completeHostClose(
     sessionId: string,
-    recovery: ActiveRecovery,
     hostCloseRequestId: string,
   ) {
-    clearTimeout(recovery.timer);
-    recovery.timer = undefined;
-    if (recovery.closeRequestId) {
-      this.internalCloses.delete(recovery.closeRequestId);
-      this.orphanInternalRequests.add(recovery.closeRequestId);
-    }
-    if (recovery.openRequestId) {
-      this.internalOpens.delete(recovery.openRequestId);
-      this.orphanInternalRequests.add(recovery.openRequestId);
-    }
-    this.closingSessions.delete(sessionId);
-    const record = this.sessions.get(sessionId);
-    if (record?.recovery === recovery) record.recovery = undefined;
-    recovery.releaseGate();
     this.clearSession(sessionId);
     this.ports.emit({ type: "session.closed", sessionId });
     this.ports.emit({ type: "request.completed", requestId: hostCloseRequestId });
@@ -917,20 +897,9 @@ export class CrashRecovery {
     phase: string,
     errorMessage: string,
   ) {
-    clearTimeout(recovery.timer);
-    recovery.timer = undefined;
-    if (recovery.closeRequestId) {
-      this.internalCloses.delete(recovery.closeRequestId);
-      this.orphanInternalRequests.add(recovery.closeRequestId);
-    }
-    if (recovery.openRequestId) {
-      this.internalOpens.delete(recovery.openRequestId);
-      this.orphanInternalRequests.add(recovery.openRequestId);
-    }
-    this.closingSessions.delete(sessionId);
-    record.recovery = undefined;
+    if (record.recovery !== recovery) return;
     if (recovery.hostCloseRequestId) {
-      this.completeHostClose(sessionId, recovery, recovery.hostCloseRequestId);
+      this.completeHostClose(sessionId, recovery.hostCloseRequestId);
       return;
     }
     this.log(sessionId, phase, {
@@ -945,9 +914,8 @@ export class CrashRecovery {
       "aborted",
       `Automatic reconnect after CLI exit failed (${recovery.attempt}/${recovery.maxRetries}). Refresh the session to continue manually.`,
     );
-    this.emitDeferredRuntimeFailed(sessionId, recovery, errorMessage);
-    recovery.releaseGate();
     this.clearSession(sessionId);
+    this.emitDeferredRuntimeFailed(sessionId, recovery, errorMessage);
   }
 
   private emitDeferredRuntimeFailed(
@@ -969,17 +937,10 @@ export class CrashRecovery {
     if (!record) return;
     if (record.recovery) {
       clearTimeout(record.recovery.timer);
-      if (record.recovery.closeRequestId) {
-        this.internalCloses.delete(record.recovery.closeRequestId);
-      }
-      if (record.recovery.openRequestId) {
-        this.internalOpens.delete(record.recovery.openRequestId);
-      }
       record.recovery.releaseGate();
     }
-    this.closingSessions.delete(sessionId);
-    for (const [id, req] of this.promptRequests) {
-      if (req.sessionId === sessionId) this.promptRequests.delete(id);
+    if (this.hostOpens.get(record.openInput.requestId) === sessionId) {
+      this.hostOpens.delete(record.openInput.requestId);
     }
     this.sessions.delete(sessionId);
   }
@@ -990,7 +951,7 @@ export class CrashRecovery {
     }
     this.internalCloses.clear();
     this.internalOpens.clear();
-    this.orphanInternalRequests.clear();
+    this.hostOpens.clear();
     this.closingSessions.clear();
     this.promptRequests.clear();
   }

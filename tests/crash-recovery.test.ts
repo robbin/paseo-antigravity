@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
+import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
 import { provider } from "../server/provider.ts";
-import { crashContinuationPrompt } from "../server/crash-recovery.ts";
+import { CrashRecovery, crashContinuationPrompt } from "../server/crash-recovery.ts";
 import {
   CRASH_MAX_RETRIES_MAX,
   CRASH_MAX_RETRIES_MIN,
@@ -137,7 +137,7 @@ async function setup(
       },
     });
 
-  const trace = async (): Promise<Array<{ launch: number; method: string; text?: string; mode?: string; model?: string; sessionId?: string }>> => {
+  const trace = async (): Promise<Array<{ launch: number; method: string; text?: string; mode?: string; model?: string; sessionId?: string; feedback?: string; configId?: string; outcome?: string }>> => {
     try {
       return (await readFile(traceFile, "utf8"))
         .trim()
@@ -170,7 +170,10 @@ async function setup(
     ...(options.withPersistence === false
       ? {}
       : { persistence: { version: 1, data: { sessionId: "native-1" } } }),
-    config: { cwd: dir, env: {}, mcpServers: {}, settings: {}, persist: true },
+    config: {
+      cwd: dir, env: {}, mcpServers: {}, settings: {}, persist: true,
+      ...(scenario === "crash-keep-config" ? { thinkingOption: "high" } : {}),
+    },
   });
   await wait((e) => e.type === "session.ready");
 
@@ -296,6 +299,30 @@ test("unexpected exit code 1 automatically reconnects via session/load, suppress
   }
 });
 
+for (const approved of [false, true]) {
+  test(`crash ${approved ? "after approval recovers" : "while waiting for approval is surfaced"}`, { timeout: 10000 }, async (t) => {
+    const h = await setup(t, "crash-at-approval");
+    await h.prompt();
+    const permission = await h.wait(e => e.type === "session.permission");
+    assert.equal(permission.type, "session.permission");
+    if (approved) {
+      await h.c.send({
+        type: "session.permission", sessionId: "s", permissionId: permission.request.id,
+        response: { behavior: "allow", selectedActionId: "yes" },
+      });
+      await h.wait(e => e.type === "session.turn" && e.state === "completed");
+      assert.equal((await h.trace()).find(r => r.method === "approval/result")?.outcome, "selected");
+      assert.equal((await h.pids()).length, 2);
+      assert.ok(!h.events.some(e => e.type === "session.runtime_failed"));
+    } else {
+      await h.wait(e => e.type === "session.runtime_failed");
+      assert.equal((await h.pids()).length, 1);
+      assert.ok(!h.events.some(crashNotice));
+      assert.ok(h.events.some(e => e.type === "session.turn" && e.state === "failed"));
+    }
+  });
+}
+
 test("new session without initial persistence captures persistence from session.opened and recovers on crash", { timeout: 10000 }, async (t) => {
   const h = await setup(t, "crash-new-session", { withPersistence: false });
   await h.prompt();
@@ -307,23 +334,27 @@ test("new session without initial persistence captures persistence from session.
   assert.equal(h.events.filter((e) => e.type === "session.runtime_failed").length, 0);
 });
 
-test("reconnected session preserves runtime model and mode changes from session.configure", { timeout: 10000 }, async (t) => {
+test("reconnect restores the current settings and clears a previous model’s thinking option", { timeout: 10000 }, async (t) => {
   const h = await setup(t, "crash-keep-config");
   await h.c.send({
     type: "session.configure",
     sessionId: "s",
     requestId: "cfg-1",
-    changes: { mode: "plan", model: "model-b" },
+    changes: { mode: "plan", model: "model-b", settings: { feedback: "on" } },
   });
   await h.wait((e) => e.type === "request.completed" && e.requestId === "cfg-1");
 
   await h.prompt();
   await h.wait((e) => e.type === "session.turn" && e.state === "completed");
 
-  const prompts = (await h.trace()).filter((r) => r.method === "session/prompt");
+  const trace = await h.trace();
+  const prompts = trace.filter((r) => r.method === "session/prompt");
   assert.equal(prompts.length, 2);
   assert.equal(prompts[1]!.mode, "plan");
   assert.equal(prompts[1]!.model, "model-b");
+  assert.equal(prompts[1]!.feedback, "on");
+  assert.ok(trace.some(r => r.launch === 1 && r.configId === "thinking"));
+  assert.ok(!trace.some(r => r.launch === 2 && r.configId === "thinking"));
 });
 
 test("repeated crashes recover within maxRetries and exhaust cleanly when limit is exceeded", { timeout: 10000 }, async (t) => {
@@ -560,4 +591,88 @@ test("crash recovery re-establishes Paseo MCP lazy proxy cleanly across reconnec
   assert.equal(createdProxies.length, 2, "initial proxy + fresh proxy for reconnected CLI");
   assert.equal(createdProxies[0]!.closed, true, "crashed process proxy was released");
   assert.equal(createdProxies[1]!.closed, false, "reconnected process proxy remains active");
+});
+
+const boundaryOpen: Extract<ProviderInput, { type: "session.open" }> = {
+  type: "session.open", requestId: "host-open", sessionId: "boundary", history: "skip",
+  persistence: { version: 1, data: { sessionId: "native-1" } },
+  config: { cwd: "/test", env: {}, mcpServers: {}, settings: {}, persist: true },
+};
+
+function recoveryBoundary(t: test.TestContext) {
+  t.mock.method(console, "log", () => {});
+  const sent: ProviderInput[] = [];
+  const emitted: ProviderEvent[] = [];
+  const recovery = new CrashRecovery({
+    transport: () => undefined,
+    async send(input) { sent.push(input); },
+    emit(event) { emitted.push(event); },
+  }, { enabled: true, backoffBaseMs: 0 });
+  t.after(() => recovery.close());
+  recovery.beforeHostInput(boundaryOpen);
+  const crash = () => {
+    recovery.event({ type: "session.turn", sessionId: "boundary", turnId: "turn", state: "started" });
+    return recovery.event(
+      { type: "session.turn", sessionId: "boundary", turnId: "turn", state: "failed" },
+      { kind: "process-exit", message: "exit code 1", code: 1, hadPendingApprovals: false },
+    );
+  };
+  const beginReopen = async () => {
+    recovery.event({ type: "session.ready", sessionId: "boundary", requestId: "host-open" });
+    assert.equal(crash().kind, "replace");
+    await sleep(10);
+    const close = sent[0];
+    assert.equal(close?.type, "session.close");
+    assert.equal(recovery.event({ type: "request.completed", requestId: close.requestId }).kind, "suppress");
+    const reopening = sent[1];
+    assert.equal(reopening?.type, "session.open");
+    return reopening.requestId;
+  };
+  return { recovery, crash, beginReopen, sent, emitted };
+}
+
+test("an initial open failure releases its recovery record", t => {
+  const { recovery, crash } = recoveryBoundary(t);
+  assert.equal(recovery.event({
+    type: "request.failed", requestId: "host-open", error: { message: "initial open failed" },
+  }).kind, "pass");
+  assert.equal(crash().kind, "pass");
+  assert.equal(recovery.isRecovering("boundary"), false);
+});
+
+test("a failed reopen hides late internal open events and unblocks runtime queries", async t => {
+  const { recovery, beginReopen, sent } = recoveryBoundary(t);
+  const requestId = await beginReopen();
+  const query = recovery.beforeHostInput({
+    type: "session.can_stop_runtime", sessionId: "boundary", requestId: "host-query",
+  });
+  assert.equal(query.kind, "wait");
+  assert.equal(recovery.beforeHostInput({
+    type: "session.permission", sessionId: "boundary", permissionId: "stale",
+    response: { behavior: "allow" },
+  }).kind, "handled");
+  recovery.event({ type: "session.runtime_failed", sessionId: "boundary", error: { message: "reopen failed" } });
+  await query.gate;
+  assert.equal(recovery.event({
+    type: "session.opened", sessionId: "boundary", requestId, restoration: "core", capabilities: [], cwd: "/test",
+  }).kind, "suppress");
+  assert.equal(recovery.event({ type: "session.ready", sessionId: "boundary", requestId }).kind, "suppress");
+  assert.equal(recovery.isRecovering("boundary"), false);
+  assert.equal(sent.length, 2);
+});
+
+test("a late continuation result is consumed after its session is closed and reused", async t => {
+  const { recovery, beginReopen, sent, emitted } = recoveryBoundary(t);
+  const requestId = await beginReopen();
+  assert.equal(recovery.event({ type: "session.ready", sessionId: "boundary", requestId }).kind, "suppress");
+  const continuation = sent[2];
+  assert.equal(continuation?.type, "session.prompt");
+  recovery.event({ type: "session.closed", sessionId: "boundary" });
+  recovery.beforeHostInput({ ...boundaryOpen, requestId: "next-open" });
+  const count = emitted.length;
+  assert.equal(recovery.event({
+    type: "session.prompt_result", sessionId: "boundary", clientMessageId: continuation.prompt.clientMessageId,
+    result: { type: "failed", error: { message: "old runtime stopped" } },
+  }).kind, "suppress");
+  assert.equal(emitted.length, count, "the replacement session receives no failure notice");
 });

@@ -46,6 +46,8 @@ const tool = (extra) =>
 
 let currentMode = "default";
 let currentModel = "model-a";
+let feedback = "off";
+let approvalTimer;
 
 const configOptions = () => [
   {
@@ -59,6 +61,14 @@ const configOptions = () => [
       { value: "model-b", name: "Model B" },
     ],
   },
+  ...(scenario === "crash-keep-config" && currentModel === "model-a" ? [{
+    id: "thinking", name: "Thinking", category: "thought_level", type: "select",
+    currentValue: "high", options: [{ value: "high", name: "High" }],
+  }] : []),
+  ...(scenario === "crash-keep-config" ? [{
+    id: "feedback", name: "Feedback", type: "select", currentValue: feedback,
+    options: [{ value: "off", name: "Off" }, { value: "on", name: "On" }],
+  }] : []),
 ];
 
 const modes = () => ({
@@ -74,6 +84,12 @@ const delayReopenMs = Number(process.env.DELAY_REOPEN_MS ?? "0");
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const m = JSON.parse(line);
   const reply = (result) => send({ id: m.id, result });
+
+  if (m.id === "approval" && !m.method) {
+    clearTimeout(approvalTimer);
+    trace({ method: "approval/result", outcome: m.result?.outcome?.outcome });
+    process.exit(1);
+  }
 
   if (m.method === "initialize") {
     reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
@@ -133,6 +149,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     if (m.params?.configId === "model" && typeof m.params?.value === "string") {
       currentModel = m.params.value;
     }
+    if (m.params?.configId === "feedback") feedback = m.params.value;
     trace({ method: m.method, configId: m.params?.configId, value: m.params?.value });
     reply({ configOptions: configOptions() });
     return;
@@ -146,7 +163,17 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 
   if (m.method === "session/prompt") {
     const promptText = m.params?.prompt?.[0]?.text ?? "";
-    trace({ method: m.method, text: promptText, mode: currentMode, model: currentModel });
+    trace({ method: m.method, text: promptText, mode: currentMode, model: currentModel, feedback });
+
+    if (scenario === "crash-at-approval" && !promptText.startsWith("[System Auto-Recovery]")) {
+      send({ id: "approval", method: "session/request_permission", params: {
+        sessionId: "native-1",
+        toolCall: { toolCallId: "approval-tool", title: "Approve test action", status: "pending", rawInput: {} },
+        options: [{ optionId: "yes", name: "Allow", kind: "allow_once" }],
+      } });
+      approvalTimer = setTimeout(() => process.exit(1), Number(process.env.APPROVAL_TIMEOUT_MS ?? "600"));
+      return;
+    }
 
     if (scenario === "auth-error") {
       process.stdout.write("Open the following link to authenticate: https://accounts.google.com/o/oauth2/auth\n", () => {
