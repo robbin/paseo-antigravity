@@ -13,6 +13,12 @@ import {
 } from "@getpaseo/plugin/server/usage";
 import { stopProcessGroup } from "./process-group";
 import { CUSTOM_PROVIDER_ID, DEFAULT_PROVIDER_ID } from "./provider";
+import {
+  DEFAULT_ACCOUNT_ID,
+  readAccounts,
+  resolveAccountEnv,
+  syncShadowHome,
+} from "./accounts";
 import type { UsageSettingsSnapshot, UsageSettingsStore } from "./settings-store";
 
 const DEFAULT_TIMEOUT_MS = 18_000;
@@ -230,8 +236,13 @@ type RunCommandResult =
   | { cancelled: CancelReason }
   | { cancelled: null; stdout: string; exitCode: number | null };
 
+interface RememberedLaunch {
+  launch: ProviderLaunch;
+  accountId?: string;
+}
+
 export class Usage {
-  private readonly launches = new Map<string, ProviderLaunch>();
+  private readonly launches = new Map<string, RememberedLaunch>();
   private readonly activeRuns = new Set<ActiveRun>();
   private readonly settingsStore?: UsageSettingsStore;
   private readonly unsubscribeSettings?: () => void;
@@ -297,11 +308,19 @@ export class Usage {
     return this.settingsStore.get();
   }
 
-  private rememberLaunch(locator: string, launch: ProviderLaunch): void {
+  forgetAccount(accountId: string): void {
+    for (const [locator, entry] of this.launches) {
+      if (entry.accountId === accountId) {
+        this.launches.delete(locator);
+      }
+    }
+  }
+
+  private rememberLaunch(locator: string, entry: RememberedLaunch): void {
     if (this.launches.has(locator)) {
       this.launches.delete(locator);
     }
-    this.launches.set(locator, launch);
+    this.launches.set(locator, entry);
     while (this.launches.size > this.maxLaunches) {
       const oldest = this.launches.keys().next().value;
       if (oldest === undefined) break;
@@ -309,13 +328,13 @@ export class Usage {
     }
   }
 
-  private getLaunch(locator: string): ProviderLaunch | undefined {
-    const launch = this.launches.get(locator);
-    if (!launch) return undefined;
+  private getLaunch(locator: string): RememberedLaunch | undefined {
+    const entry = this.launches.get(locator);
+    if (!entry) return undefined;
     // Refresh LRU order so active cached locators stay resident.
     this.launches.delete(locator);
-    this.launches.set(locator, launch);
-    return launch;
+    this.launches.set(locator, entry);
+    return entry;
   }
 
   private runUsageCommand(
@@ -494,20 +513,28 @@ export class Usage {
             scope.provider !== DEFAULT_PROVIDER_ID && scope.provider !== CUSTOM_PROVIDER_ID)
           return [];
         if (!scope.launch) return [];
-        const launch = {
+        const resolved = resolveAccountEnv({
+          launchEnv: scope.launch.env,
+          sessionEnv: scope.kind === "session" ? scope.env : undefined,
+          sync: false,
+        });
+        const launch: ProviderLaunch = {
           ...scope.launch,
-          env: {
-            ...scope.launch.env,
-            ...(scope.kind === "session" ? scope.env : {}),
-          },
+          env: resolved.env,
         };
         const directories = directoryArgs(launch.args);
         const key = directories.length
           ? hashAccountKey(JSON.stringify([accountKey(launch.env), directories]))
           : accountKey(launch.env);
         const locator = hashAccountKey(JSON.stringify(launch));
-        this.rememberLaunch(locator, launch);
-        return [{ key, input: { launch: locator, generation: this.generation } }];
+        this.rememberLaunch(locator, { launch, accountId: resolved.accountId });
+        return [
+          {
+            key,
+            ...(resolved.accountName ? { label: resolved.accountName } : {}),
+            input: { launch: locator, generation: this.generation },
+          },
+        ];
       },
       fetch: async (value) => {
         await this.ensureSettingsLoaded();
@@ -518,8 +545,15 @@ export class Usage {
         }
         const startGeneration = this.generation;
         const { launch: locator } = input.parse(value);
-        const launch = this.getLaunch(locator);
-        if (!launch) throw new Error("Antigravity launch no longer exists");
+        const remembered = this.getLaunch(locator);
+        if (!remembered) throw new Error("Antigravity launch no longer exists");
+        const { launch, accountId } = remembered;
+        if (accountId && accountId !== DEFAULT_ACCOUNT_ID) {
+          if (!readAccounts().accounts.some((account) => account.id === accountId)) {
+            throw new Error("Antigravity account is no longer configured.");
+          }
+          syncShadowHome(accountId);
+        }
         const acpIndex = launch.args.indexOf("acp");
         if (acpIndex < 0)
           throw new Error("Antigravity launch does not contain the acp subcommand");

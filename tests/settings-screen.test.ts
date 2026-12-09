@@ -71,6 +71,7 @@ registerHooks({
           export const SettingsInput = "SettingsInput";
           export const SettingsRow = "SettingsRow";
           export const SettingsAction = "SettingsAction";
+          export async function copyText() {}
           export function useToast() {
             return {
               show(message, options) {
@@ -106,6 +107,9 @@ registerHooks({
                 return raw.replace(/\\{\\{(\\w+)\\}\\}/g, (_, k) => (k in vars ? String(vars[k]) : "{{" + k + "}}"));
               },
             };
+          }
+          export function useRpc() {
+            return async () => ({});
           }
           export function useSettings(definition) {
             const harness = globalThis.__paseoClientTestHarness;
@@ -339,7 +343,7 @@ const surfaceProps: PluginSurfaceProps = {
   layout: { compact: false, platform: "web" },
 };
 
-test("client entry registers stall-recovery settings screen and cleans up cleanly", async () => {
+test("client entry registers settings and accounts screens and cleans up cleanly", async () => {
   const { default: contributeClient } = (await import(CLIENT_ENTRY_PATH)) as {
     default: ClientContributeFn;
   };
@@ -353,12 +357,15 @@ test("client entry registers stall-recovery settings screen and cleans up cleanl
       };
     },
   });
-  assert.equal(registered.length, 1);
+  assert.equal(registered.length, 2);
   assert.equal(registered[0]!.id, "stall-recovery");
   assert.equal(registered[0]!.icon, "SlidersHorizontal");
   assert.equal(typeof registered[0]!.Component, "function");
+  assert.equal(registered[1]!.id, "accounts");
+  assert.equal(registered[1]!.icon, "UserRound");
+  assert.equal(typeof registered[1]!.Component, "function");
   await cleanup();
-  assert.equal(removed, 1);
+  assert.equal(removed, 2);
 });
 
 test("settings screen renders loading, error, and invalid states including reset failure feedback", async () => {

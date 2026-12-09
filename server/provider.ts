@@ -7,7 +7,9 @@ import type {
   ProviderConnection,
   ProviderEvent,
   ProviderInput,
+  ProviderPersistence,
 } from "@getpaseo/plugin/server/provider";
+import { DEFAULT_ACCOUNT_ID, resolveAccountEnv } from "./accounts";
 import {
   createTransport,
   type Context,
@@ -34,11 +36,42 @@ import { ambiguousServer } from "./mcp-tools";
 interface RequestState {
   failure?: string;
   sessionId?: string;
+  /** Non-default account ID resolved for this request (persisted on opened/listed sessions). */
+  accountId?: string;
   /** A `session.open` that has not settled; "proxied" when it may get the Paseo MCP proxy. */
   open?: "plain" | "proxied";
   /** The session's Paseo MCP proxy, until the transport that owns its lifetime exists. */
   proxy?: McpProxy;
   proxyOwned?: boolean;
+}
+function readPersistenceAccountId(persistence: ProviderPersistence | undefined): string | undefined {
+  if (
+    !persistence ||
+    typeof persistence.data !== "object" ||
+    persistence.data === null ||
+    Array.isArray(persistence.data)
+  ) {
+    return undefined;
+  }
+  const value = (persistence.data as Record<string, unknown>).accountId;
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+function withPersistenceAccountId(
+  persistence: ProviderPersistence,
+  accountId: string | undefined,
+): ProviderPersistence {
+  if (!accountId || accountId === DEFAULT_ACCOUNT_ID) return persistence;
+  if (
+    typeof persistence.data !== "object" ||
+    persistence.data === null ||
+    Array.isArray(persistence.data)
+  ) {
+    return persistence;
+  }
+  return {
+    ...persistence,
+    data: { ...persistence.data, accountId },
+  };
 }
 /** How a session's proxy start ended: the proxy, or why the session opens without one. */
 interface ProxyStart {
@@ -130,7 +163,13 @@ export function provider(
       let phase = "CLI version check";
       let safeFailure: string | undefined;
       try {
-        const version = await (testOptions.checkVersion ?? checkCliVersion)(launch, remaining());
+        const resolved = resolveAccountEnv({ launchEnv: launch.env, sync: true });
+        const effectiveLaunch =
+          resolved.env.HOME === launch.env.HOME ? launch : { ...launch, env: resolved.env };
+        const version = await (testOptions.checkVersion ?? checkCliVersion)(
+          effectiveLaunch,
+          remaining(),
+        );
         phase = "ACP handshake";
         const probes = new Set<OwnedTransport>();
         try {
@@ -148,7 +187,7 @@ export function provider(
                 }
               }
               const t = createTransport(
-                launch,
+                effectiveLaunch,
                 { cwd: homedir(), env: {} },
                 () => {},
                 {
@@ -166,7 +205,7 @@ export function provider(
             },
           });
           const connection = await probe.connect({
-            launch,
+            launch: effectiveLaunch,
             versions: [1],
             capabilities: [],
           });
@@ -221,6 +260,7 @@ export function provider(
       const starting = new Set<{ controller: AbortController; done: Promise<ProxyStart> }>();
       const listeners = new Set<(e: ProviderEvent) => void>();
       const transports = new Map<string, OwnedTransport>();
+      const sessionAccounts = new Map<string, string>();
       const failures = new Map<string, string>();
       // All host request IDs share the SDK acknowledgement namespace, not only
       // Stop IDs. Reserve before dispatch to reject collisions in either order.
@@ -337,7 +377,15 @@ export function provider(
         acpOptions: options,
         transformers: [vendor],
         connector: async () => {
-          const context = scope.getStore() ?? { cwd: homedir(), env: {} };
+          const stored = scope.getStore();
+          const context: Context & { request?: RequestState } = stored ?? (() => {
+            const resolved = resolveAccountEnv({ launchEnv: launch.env, sync: true });
+            const env: Record<string, string> =
+              resolved.accountId && resolved.accountId !== DEFAULT_ACCOUNT_ID && resolved.env.HOME
+                ? { HOME: resolved.env.HOME }
+                : {};
+            return { cwd: homedir(), env };
+          })();
           if (context.sessionId) failures.delete(context.sessionId);
           if (prepareHelper) {
             try {
@@ -413,8 +461,13 @@ export function provider(
       const off = core.onEvent((e) => {
         const wireStopReason = "sessionId" in e
           ? transports.get(e.sessionId)?.watch.turn?.stopReason : undefined;
+        const requestState =
+          "requestId" in e && typeof e.requestId === "string"
+            ? requests.get(e.requestId)
+            : undefined;
         const requestFailure = e.type === "request.failed"
-          ? requests.get(e.requestId)?.failure : undefined;
+          ? requestState?.failure : undefined;
+        const requestAccountId = requestState?.accountId;
         if ((e.type === "request.completed" || e.type === "request.failed" ||
             e.type === "catalog" || e.type === "sessions" || e.type === "session.ready") &&
             typeof e.requestId === "string") {
@@ -424,16 +477,39 @@ export function provider(
           requests.delete(e.requestId);
           settleStop(e.requestId, "acknowledged", e.type !== "request.failed");
         }
+        if (e.type === "session.opened") {
+          const accountId = requestAccountId ?? sessionAccounts.get(e.sessionId);
+          if (accountId && accountId !== DEFAULT_ACCOUNT_ID) {
+            sessionAccounts.set(e.sessionId, accountId);
+            if (e.persistence) {
+              e = { ...e, persistence: withPersistenceAccountId(e.persistence, accountId) };
+            }
+          }
+        }
+        if (e.type === "session.persistence") {
+          const accountId = sessionAccounts.get(e.sessionId);
+          if (accountId && accountId !== DEFAULT_ACCOUNT_ID) {
+            e = { ...e, persistence: withPersistenceAccountId(e.persistence, accountId) };
+          }
+        }
         if (e.type === "session.prompt_result")
           forgetReplacement(e.sessionId, e.clientMessageId);
         if (e.type === "session.closed" || e.type === "session.runtime_failed")
           replacements.delete(e.sessionId);
         // Paseo validates the import directory before sending session.open.
-        if (e.type === "sessions")
+        if (e.type === "sessions") {
+          const normalized = normalizeSessionCwds(e.sessions);
           e = {
             ...e,
-            sessions: normalizeSessionCwds(e.sessions),
+            sessions:
+              requestAccountId && requestAccountId !== DEFAULT_ACCOUNT_ID
+                ? normalized.map((session) => ({
+                    ...session,
+                    persistence: withPersistenceAccountId(session.persistence, requestAccountId),
+                  }))
+                : normalized,
           };
+        }
         if (
           e.type === "request.failed" ||
           e.type === "session.runtime_failed" ||
@@ -453,6 +529,7 @@ export function provider(
         }
         if (e.type === "session.closed") {
           transports.delete(e.sessionId);
+          sessionAccounts.delete(e.sessionId);
           failures.delete(e.sessionId);
         }
         if (e.type === "session.turn") {
@@ -565,21 +642,51 @@ export function provider(
             if (!pending) replacements.set(replacement.sessionId, pending = new Set());
             pending.add(replacement.id);
           }
-          const context: Context =
-            input.type === "session.open"
-              ? {
-                  cwd: input.config.cwd,
-                  env: input.config.env,
-                  sessionId: input.sessionId,
-                  mcpServerNames: Object.keys(input.config.mcpServers),
-                }
-              : {
-                  // sessions.cwd is an ACP query filter, not a launch directory.
-                  cwd: input.type === "catalog" && input.cwd ? input.cwd : homedir(),
-                  env: {},
-                };
           if (requestId !== undefined) requests.set(requestId, reservation);
           try {
+            let context: Context;
+            if (input.type === "session.open") {
+              const requestedAccountId = input.persistence
+                ? (readPersistenceAccountId(input.persistence) ?? DEFAULT_ACCOUNT_ID)
+                : undefined;
+              const resolved = resolveAccountEnv({
+                launchEnv: launch.env,
+                sessionEnv: input.config.env,
+                accountId: requestedAccountId,
+                sync: true,
+              });
+              const nonDefault =
+                resolved.accountId && resolved.accountId !== DEFAULT_ACCOUNT_ID
+                  ? resolved.accountId
+                  : undefined;
+              if (nonDefault) reservation.accountId = nonDefault;
+              context = {
+                cwd: input.config.cwd,
+                env:
+                  nonDefault && resolved.env.HOME
+                    ? { ...input.config.env, HOME: resolved.env.HOME }
+                    : input.config.env,
+                sessionId: input.sessionId,
+                mcpServerNames: Object.keys(input.config.mcpServers),
+              };
+            } else if (input.type === "catalog" || input.type === "sessions") {
+              const resolved = resolveAccountEnv({ launchEnv: launch.env, sync: true });
+              const nonDefault =
+                resolved.accountId && resolved.accountId !== DEFAULT_ACCOUNT_ID
+                  ? resolved.accountId
+                  : undefined;
+              if (input.type === "sessions" && nonDefault) reservation.accountId = nonDefault;
+              context = {
+                // sessions.cwd is an ACP query filter, not a launch directory.
+                cwd: input.type === "catalog" && input.cwd ? input.cwd : homedir(),
+                env: nonDefault && resolved.env.HOME ? { HOME: resolved.env.HOME } : {},
+              };
+            } else {
+              context = {
+                cwd: homedir(),
+                env: {},
+              };
+            }
             // Only an open that needs a proxy waits; every other request, and every request
             // while the setting is off, keeps its original synchronous dispatch.
             if (target) {
@@ -670,6 +777,7 @@ export function provider(
               owned.clear();
               proxies.clear();
               transports.clear();
+              sessionAccounts.clear();
               failures.clear();
               replacements.clear();
               stops.clear();

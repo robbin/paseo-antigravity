@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { basename, delimiter, isAbsolute } from "node:path";
 import type { ProviderRegistration } from "@getpaseo/plugin/server/provider";
+import { resolveAccountEnv } from "./accounts";
 
 // Only the ordinary official CLI launch is known to have a cwd-independent
 // model/mode catalog. Unknown flags, custom agents and wrappers keep per-target
@@ -44,10 +45,15 @@ export function createCatalogCacheKey(
         return undefined;
     }
 
+    // Resolve the active account's shadow HOME unless launch.env.HOME is explicitly
+    // overridden (so switching active accounts separates catalog discovery automatically).
+    const effectiveEnv = resolveAccountEnv({ launchEnv: launch.env, sync: false }).env;
+    if (effectiveEnv.HOME && !isAbsolute(effectiveEnv.HOME)) return undefined;
+
     // Include ALL env values (not an authentication-variable allowlist). Sort by
     // code unit rather than locale; preserve argv order. Never return/log raw
-    // credentials, paths or arguments. No filesystem reads or CLI probes here.
-    const env = Object.entries(launch.env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+    // credentials, paths or arguments.
+    const env = Object.entries(effectiveEnv).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
     const digest = createHash("sha256")
       .update(JSON.stringify([`${providerId}:catalog/v1`, launch.command, launch.args, env]))
       .digest("hex");

@@ -1,5 +1,21 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  accountsAdd,
+  accountsList,
+  accountsRemove,
+  accountsSetActive,
+  accountsSignIn,
+} from "./shared/accounts";
 import { mcpLazyProxySettings, stallRecoverySettings, usageQuotaSettings } from "./shared/settings";
+import {
+  addAccount,
+  listAccounts,
+  multiAccountSupported,
+  readAccounts,
+  removeAccount,
+  setActive,
+} from "./server/accounts";
+import { launchSignIn } from "./server/signin";
 import {
   createMcpProxySettingsStore,
   createRecoverySettingsStore,
@@ -29,6 +45,31 @@ export default function contribute(server: PluginServerContext) {
       mcpProxyStore,
     }),
   );
+
+  server.handle(accountsList, () => ({
+    active: readAccounts().active,
+    accounts: listAccounts(),
+    multiAccount: multiAccountSupported(),
+  }));
+
+  server.handle(accountsSetActive, ({ id }) => {
+    setActive(id);
+    return { active: readAccounts().active };
+  });
+
+  server.handle(accountsAdd, ({ name }) => {
+    const account = addAccount(name);
+    return { id: account.id, name: account.name };
+  });
+
+  server.handle(accountsRemove, ({ id }) => {
+    removeAccount(id);
+    usage.forgetAccount(id);
+    return { removed: id, active: readAccounts().active };
+  });
+
+  server.handle(accountsSignIn, ({ id }) => launchSignIn(id));
+
   return () => {
     usage.dispose();
     settingsStore.dispose();

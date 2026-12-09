@@ -7,8 +7,15 @@ import type {
 } from "@getpaseo/plugin/server";
 import type { ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import type { UsageSourceRegistration } from "@getpaseo/plugin/server/usage";
-import type { SettingsDefinition } from "@getpaseo/plugin";
+import type { PluginRpcContract, SettingsDefinition } from "@getpaseo/plugin";
 import contribute from "../index.server.ts";
+import {
+  accountsAdd,
+  accountsList,
+  accountsRemove,
+  accountsSetActive,
+  accountsSignIn,
+} from "../shared/accounts.ts";
 import {
   MCP_LAZY_PROXY_DEFAULTS,
   STALL_RECOVERY_DEFAULTS,
@@ -16,10 +23,11 @@ import {
   type usageQuotaSettingsSchema,
 } from "../shared/settings.ts";
 
-test("contribute registers shared host settings, usage, and default plus opt-in ACP providers", async () => {
+test("contribute registers shared host settings, usage, account RPCs, and default plus opt-in ACP providers", async () => {
   const providers: ProviderRegistration[] = [];
   const usageSources: UsageSourceRegistration[] = [];
   const registeredSettings: SettingsDefinition[] = [];
+  const rpcHandlers = new Map<string, (input: unknown) => unknown>();
   let unsubscribed = 0;
   let emitUsageState:
     | ((state: PluginSettingsState<typeof usageQuotaSettingsSchema>) => void)
@@ -57,13 +65,17 @@ test("contribute registers shared host settings, usage, and default plus opt-in 
       registerUsageSource(registration: UsageSourceRegistration) {
         usageSources.push(registration);
       },
+      handle(contract: PluginRpcContract, handler: (input: unknown) => unknown) {
+        rpcHandlers.set(contract.name, handler);
+      },
     },
     {
       get(target, key) {
         assert.ok(
           key === "registerProvider" ||
             key === "registerSettings" ||
-            key === "registerUsageSource",
+            key === "registerUsageSource" ||
+            key === "handle",
           `unexpected plugin contribution: ${String(key)}`,
         );
         return Reflect.get(target, key);
@@ -99,6 +111,19 @@ test("contribute registers shared host settings, usage, and default plus opt-in 
   assert.equal(typeof custom.connect, "function");
   assert.equal(typeof custom.status, "function");
   assert.equal(typeof custom.getCatalogCacheKey, "function");
+
+  assert.deepEqual(
+    [...rpcHandlers.keys()],
+    [
+      accountsList.name,
+      accountsSetActive.name,
+      accountsAdd.name,
+      accountsRemove.name,
+      accountsSignIn.name,
+    ],
+  );
+  const listed = accountsList.output.parse(await rpcHandlers.get(accountsList.name)!({}));
+  assert.equal(listed.accounts[0]?.id, "default");
 
   assert.equal(usageSources.length, 1);
   const usageSource = usageSources[0]!;
