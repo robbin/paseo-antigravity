@@ -9,7 +9,7 @@ import type {
   ProviderInput,
   ProviderPersistence,
 } from "@getpaseo/plugin/server/provider";
-import { DEFAULT_ACCOUNT_ID, resolveAccountEnv } from "./accounts";
+import { AccountError, DEFAULT_ACCOUNT_ID, resolveAccountEnv } from "./accounts";
 import {
   createTransport,
   type Context,
@@ -160,12 +160,13 @@ export function provider(
         Date.now() +
         (testOptions.statusTimeoutMs ?? options.startupTimeoutMs ?? 95000);
       const remaining = () => Math.max(1, deadline - Date.now());
-      let phase = "CLI version check";
+      let phase = "account setup";
       let safeFailure: string | undefined;
       try {
         const resolved = resolveAccountEnv({ launchEnv: launch.env, sync: true });
         const effectiveLaunch =
           resolved.env.HOME === launch.env.HOME ? launch : { ...launch, env: resolved.env };
+        phase = "CLI version check";
         const version = await (testOptions.checkVersion ?? checkCliVersion)(
           effectiveLaunch,
           remaining(),
@@ -218,8 +219,11 @@ export function provider(
           diagnostic: `CLI ${version} and ACP handshake succeeded. Account and model access are still verified when opening a session.\n${signIn}`,
         };
       } catch (error) {
-        if (phase === "CLI version check" && error instanceof Error)
+        if (error instanceof AccountError) {
           safeFailure = error.message;
+        } else if (phase === "CLI version check" && error instanceof Error) {
+          safeFailure = error.message;
+        }
         return {
           available: false,
           // Only our fixed transport diagnostics are safe to show. Never echo raw
@@ -478,12 +482,17 @@ export function provider(
           settleStop(e.requestId, "acknowledged", e.type !== "request.failed");
         }
         if (e.type === "session.opened") {
-          const accountId = requestAccountId ?? sessionAccounts.get(e.sessionId);
+          const accountId =
+            typeof e.requestId === "string"
+              ? requestAccountId
+              : sessionAccounts.get(e.sessionId);
           if (accountId && accountId !== DEFAULT_ACCOUNT_ID) {
             sessionAccounts.set(e.sessionId, accountId);
             if (e.persistence) {
               e = { ...e, persistence: withPersistenceAccountId(e.persistence, accountId) };
             }
+          } else {
+            sessionAccounts.delete(e.sessionId);
           }
         }
         if (e.type === "session.persistence") {
@@ -494,8 +503,10 @@ export function provider(
         }
         if (e.type === "session.prompt_result")
           forgetReplacement(e.sessionId, e.clientMessageId);
-        if (e.type === "session.closed" || e.type === "session.runtime_failed")
+        if (e.type === "session.closed" || e.type === "session.runtime_failed") {
           replacements.delete(e.sessionId);
+          sessionAccounts.delete(e.sessionId);
+        }
         // Paseo validates the import directory before sending session.open.
         if (e.type === "sessions") {
           const normalized = normalizeSessionCwds(e.sessions);

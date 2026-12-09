@@ -47,7 +47,7 @@ function errorText(error: unknown): string {
   return "Unknown error.";
 }
 
-export function AccountsSettingsScreen({ theme, layout }: PluginSurfaceProps) {
+export function AccountsSettingsScreen({ theme, layout, host }: PluginSurfaceProps) {
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
 
@@ -59,6 +59,7 @@ export function AccountsSettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   const inputRef = useRef<SettingsInputHandle>(null);
   const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
 
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [data, setData] = useState<AccountsData | null>(null);
@@ -70,27 +71,37 @@ export function AccountsSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [signInNotice, setSignInNotice] = useState<SignInNotice | null>(null);
 
-  const load = async () => {
+  const load = async (): Promise<boolean> => {
+    const seq = ++loadSeqRef.current;
     setLoadError(null);
     try {
       const next = await listAccounts({});
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || seq !== loadSeqRef.current) return false;
       setData(next);
       setStatus("ready");
+      return true;
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || seq !== loadSeqRef.current) return false;
       setLoadError(errorText(error));
       setStatus("error");
+      return false;
     }
   };
 
   useEffect(() => {
     mountedRef.current = true;
+    setStatus("loading");
+    setData(null);
+    setActionError(null);
+    setDraftError(null);
+    setConfirmRemoveId(null);
+    setSignInNotice(null);
     void load();
     return () => {
       mountedRef.current = false;
+      loadSeqRef.current++;
     };
-  }, []);
+  }, [host.id]);
 
   const styles = useMemo(
     () => ({
@@ -239,7 +250,8 @@ export function AccountsSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     setBusyKey(`use:${account.id}`);
     try {
       await setActiveAccount({ id: account.id });
-      await load();
+      const refreshed = await load();
+      if (!mountedRef.current || !refreshed) return;
       toast.show(t("accountsSwitchedToast", { name: account.name }), { variant: "success" });
     } catch (error) {
       if (mountedRef.current) setActionError(errorText(error));
@@ -270,7 +282,8 @@ export function AccountsSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       if (!mountedRef.current) return;
       setConfirmRemoveId(null);
       setSignInNotice((current) => (current?.id === account.id ? null : current));
-      await load();
+      const refreshed = await load();
+      if (!mountedRef.current || !refreshed) return;
       toast.show(t("accountsRemovedToast", { name: account.name }), { variant: "info" });
     } catch (error) {
       if (mountedRef.current) setActionError(errorText(error));
@@ -293,8 +306,11 @@ export function AccountsSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       if (!mountedRef.current) return;
       setDraftName("");
       inputRef.current?.replaceText("");
-      await load();
-      toast.show(t("accountsAddedToast", { name: created.name }), { variant: "success" });
+      const refreshed = await load();
+      if (!mountedRef.current) return;
+      if (refreshed) {
+        toast.show(t("accountsAddedToast", { name: created.name }), { variant: "success" });
+      }
       try {
         const result = await signInAccount({ id: created.id });
         if (mountedRef.current) {
@@ -321,9 +337,11 @@ export function AccountsSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     if (!signInNotice) return;
     try {
       await copyText(signInNotice.command);
+      if (!mountedRef.current) return;
       setActionError(null);
       toast.show(t("accountsCopiedToast"), { variant: "success" });
     } catch {
+      if (!mountedRef.current) return;
       setActionError(t("accountsCopyError"));
     }
   };

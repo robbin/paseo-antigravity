@@ -9,6 +9,7 @@ interface AccountsHarness {
   toasts: Array<{ message: string; variant?: string }>;
   copied: string[];
   failCopy?: boolean;
+  copyDelay?: Promise<void>;
   handlers: Record<string, (input: unknown) => Promise<unknown>>;
 }
 
@@ -58,6 +59,7 @@ registerHooks({
           export const SettingsAction = "SettingsAction";
           export async function copyText(text) {
             const h = globalThis.__paseoAccountsTestHarness;
+            if (h?.copyDelay) await h.copyDelay;
             if (h?.failCopy) throw new Error("clipboard unavailable");
             h?.copied.push(text);
           }
@@ -177,7 +179,7 @@ function createRenderer() {
     useEffect(effect: () => void | (() => void), deps?: unknown[]) {
       const inst = activeInstance!;
       const idx = hookIdx++;
-      const entry = inst.hooks[idx] as { deps?: unknown[] } | undefined;
+      const entry = inst.hooks[idx] as { deps?: unknown[]; cleanup?: () => void } | undefined;
       const changed =
         !entry ||
         !deps ||
@@ -185,9 +187,13 @@ function createRenderer() {
         deps.length !== entry.deps.length ||
         deps.some((d, i) => !Object.is(d, entry.deps![i]));
       if (changed) {
-        inst.hooks[idx] = { deps };
+        const prevCleanup = entry?.cleanup;
+        const nextEntry: { deps?: unknown[]; cleanup?: () => void } = { deps };
+        inst.hooks[idx] = nextEntry;
         inst.pendingEffects.push(() => {
-          effect();
+          prevCleanup?.();
+          const cleanup = effect();
+          if (typeof cleanup === "function") nextEntry.cleanup = cleanup;
         });
       }
     },
@@ -257,7 +263,19 @@ function createRenderer() {
     }
   }
 
-  return { render };
+  function unmount() {
+    for (const inst of instances.values()) {
+      for (const hook of inst.hooks) {
+        if (hook && typeof hook === "object" && "cleanup" in hook) {
+          const cleanup = (hook as { cleanup?: () => void }).cleanup;
+          cleanup?.();
+        }
+      }
+    }
+    instances.clear();
+  }
+
+  return { render, unmount };
 }
 
 function findAll(nodes: Array<VNode | string>, predicate: (n: VNode) => boolean): VNode[] {
@@ -423,4 +441,105 @@ test("AccountsSettingsScreen shows Windows Default-only message when multiAccoun
   assert.equal(findAll(tree, (n) => n.type === "SettingsInput").length, 0);
   const rows = findAll(tree, (n) => n.type === "SettingsRow");
   assert.ok(rows.some((r) => String(r.props.label).includes("Windows 仅支持 Default 账号")));
+});
+
+test("AccountsSettingsScreen reloads on host.id change, suppresses success toast when reload fails, and guards unmounted copy", async () => {
+  const { AccountsSettingsScreen } = (await import(ACCOUNTS_SCREEN_PATH)) as {
+    AccountsSettingsScreen: (props: PluginSurfaceProps) => ReactElement | null;
+  };
+
+  let currentHost = "local";
+  let failList = false;
+  let resolveCopy!: () => void;
+  const hostAccounts: Record<string, { active: string; accounts: Array<{ id: string; name: string }> }> = {
+    local: {
+      active: "default",
+      accounts: [
+        { id: "default", name: "Default" },
+        { id: "nvm", name: "nvm" },
+      ],
+    },
+    remote: {
+      active: "work",
+      accounts: [
+        { id: "default", name: "Default" },
+        { id: "work", name: "Work" },
+      ],
+    },
+  };
+
+  g.__paseoAccountsTestHarness = {
+    locale: "en",
+    toasts: [],
+    copied: [],
+    handlers: {
+      "accounts.list": async () => {
+        if (failList) throw new Error("host unreachable");
+        const entry = hostAccounts[currentHost]!;
+        return { active: entry.active, accounts: entry.accounts, multiAccount: true };
+      },
+      "accounts.set-active": async () => {
+        // Trigger a list failure on the refresh right after set-active succeeds.
+        failList = true;
+        return { active: "nvm" };
+      },
+      "accounts.sign-in": async () => ({
+        launched: false,
+        host: "remote",
+        command: "HOME='/tmp/work' '/opt/bin/agy'",
+      }),
+    },
+  };
+
+  const renderer = createRenderer();
+  renderer.render(React.createElement(AccountsSettingsScreen, surfaceProps));
+  await flush();
+  let tree = renderer.render(React.createElement(AccountsSettingsScreen, surfaceProps));
+  assert.ok(findAll(tree, (n) => n.type === "SettingsRow" && n.props.label === "nvm").length === 1);
+
+  // Switching active account when the subsequent load() fails must NOT fire a success toast.
+  const useButton = findAll(
+    tree,
+    (n) => n.type === "Pressable" && textContent(n.children).trim() === "Use",
+  )[0]!;
+  await (useButton.props.onPress as () => Promise<void>)();
+  await flush();
+  assert.equal(g.__paseoAccountsTestHarness.toasts.length, 0);
+
+  // Switching host.id reloads accounts for the new host instead of keeping stale state.
+  failList = false;
+  currentHost = "remote";
+  const remoteProps: PluginSurfaceProps = {
+    ...surfaceProps,
+    host: { id: "remote", label: "Remote" },
+  };
+  tree = renderer.render(React.createElement(AccountsSettingsScreen, remoteProps));
+  await flush();
+  tree = renderer.render(React.createElement(AccountsSettingsScreen, remoteProps));
+  assert.ok(findAll(tree, (n) => n.type === "SettingsRow" && n.props.label === "Work").length === 1);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsRow" && n.props.label === "nvm").length, 0);
+
+  // Unmounting while copyText is in flight must not emit a toast after unmount.
+  const signInButton = findAll(
+    tree,
+    (n) => n.type === "Pressable" && textContent(n.children).trim() === "Sign in",
+  )[0]!;
+  await (signInButton.props.onPress as () => Promise<void>)();
+  await flush();
+  tree = renderer.render(React.createElement(AccountsSettingsScreen, remoteProps));
+
+  const copyPromise = new Promise<void>((resolve) => {
+    resolveCopy = resolve;
+  });
+  g.__paseoAccountsTestHarness.copyDelay = copyPromise;
+  const copyButton = findAll(
+    tree,
+    (n) => n.type === "Pressable" && textContent(n.children).includes("Copy command"),
+  )[0]!;
+  // Trigger copy, unmount while copyText is still pending, then resolve and verify no toast fires.
+  const pendingCopy = (copyButton.props.onPress as () => Promise<void>)();
+  renderer.unmount();
+  resolveCopy();
+  await pendingCopy;
+  assert.equal(g.__paseoAccountsTestHarness.toasts.length, 0);
 });

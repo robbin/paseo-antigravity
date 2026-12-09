@@ -27,6 +27,14 @@ import {
 
 export { DEFAULT_ACCOUNT_ID, DEFAULT_ACCOUNT_NAME, type Account };
 
+/** Safe, path-free error message suitable for RPC responses, provider diagnostics, and UI. */
+export class AccountError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AccountError";
+  }
+}
+
 /**
  * Antigravity resolves its config root as `$HOME/.gemini`. Each non-Default account uses an
  * isolated shadow home under `~/.paseo/plugin-data/better-paseo-antigravity/accounts/<id>/home`:
@@ -137,7 +145,7 @@ export function listAccounts(platform: NodeJS.Platform = process.platform): Acco
 export function setActive(id: string, platform: NodeJS.Platform = process.platform): void {
   const state = readAccounts(platform);
   if (id !== DEFAULT_ACCOUNT_ID && !state.accounts.some((account) => account.id === id)) {
-    throw new Error("Unknown account.");
+    throw new AccountError("Unknown account.");
   }
   if (!multiAccountSupported(platform)) return;
   writeState({ active: id, accounts: state.accounts });
@@ -145,28 +153,28 @@ export function setActive(id: string, platform: NodeJS.Platform = process.platfo
 
 export function addAccount(name: string, platform: NodeJS.Platform = process.platform): Account {
   if (!multiAccountSupported(platform)) {
-    throw new Error(
+    throw new AccountError(
       "Multiple accounts are not supported on Windows: agy keeps one sign-in per Windows user.",
     );
   }
   const trimmed = name.trim();
-  if (trimmed.length === 0) throw new Error("An account needs a name.");
+  if (trimmed.length === 0) throw new AccountError("An account needs a name.");
   if (trimmed.length > MAX_ACCOUNT_NAME_LENGTH) {
-    throw new Error(`Account name must be at most ${MAX_ACCOUNT_NAME_LENGTH} characters.`);
+    throw new AccountError(`Account name must be at most ${MAX_ACCOUNT_NAME_LENGTH} characters.`);
   }
   const id = slugifyAccountName(trimmed);
   if (id.length === 0) {
-    throw new Error("Account name must contain at least one ASCII letter or digit.");
+    throw new AccountError("Account name must contain at least one ASCII letter or digit.");
   }
   if (id.length > MAX_ACCOUNT_ID_LENGTH) {
-    throw new Error(`Account ID must be at most ${MAX_ACCOUNT_ID_LENGTH} characters.`);
+    throw new AccountError(`Account ID must be at most ${MAX_ACCOUNT_ID_LENGTH} characters.`);
   }
   if (id === DEFAULT_ACCOUNT_ID) {
-    throw new Error(`"${DEFAULT_ACCOUNT_NAME}" is reserved for the Default account.`);
+    throw new AccountError(`"${DEFAULT_ACCOUNT_NAME}" is reserved for the Default account.`);
   }
   const state = readAccounts(platform);
   if (state.accounts.some((account) => account.id === id)) {
-    throw new Error(`An account named "${trimmed}" already exists.`);
+    throw new AccountError(`An account named "${trimmed}" already exists.`);
   }
 
   writeShadowLinks(shadowHomePath(id), id);
@@ -176,16 +184,24 @@ export function addAccount(name: string, platform: NodeJS.Platform = process.pla
 }
 
 export function removeAccount(id: string, platform: NodeJS.Platform = process.platform): void {
-  if (id === DEFAULT_ACCOUNT_ID) throw new Error("The Default account cannot be removed.");
+  if (id === DEFAULT_ACCOUNT_ID) throw new AccountError("The Default account cannot be removed.");
   const state = readAccounts(platform);
   if (!state.accounts.some((account) => account.id === id)) {
-    throw new Error("Unknown account.");
+    throw new AccountError("Unknown account.");
   }
-  rmSync(pluginDataDir("accounts", id), { recursive: true, force: true });
+  // Persist the updated account list first so a state-write failure never leaves a
+  // dangling store entry pointing at a deleted shadow home.
   writeState({
     active: state.active === id ? DEFAULT_ACCOUNT_ID : state.active,
     accounts: state.accounts.filter((account) => account.id !== id),
   });
+  try {
+    rmSync(pluginDataDir("accounts", id), { recursive: true, force: true });
+  } catch {
+    throw new AccountError(
+      "Removed the account from settings, but failed to clean up its local folder.",
+    );
+  }
 }
 
 /** `null` for Default, which uses the real home directory without a `HOME` override. */
@@ -253,7 +269,7 @@ export function resolveAccountEnv(options: {
 
   const account = state.accounts.find((candidate) => candidate.id === targetId);
   if (!account) {
-    throw new Error("Antigravity account is no longer configured.");
+    throw new AccountError("Antigravity account is no longer configured.");
   }
 
   const home = shadowHomePath(account.id);
@@ -267,24 +283,31 @@ export function resolveAccountEnv(options: {
 
 function shadowHomePath(id: string): string {
   if (!ACCOUNT_ID_PATTERN.test(id) || id.length > MAX_ACCOUNT_ID_LENGTH) {
-    throw new Error("Invalid account ID.");
+    throw new AccountError("Invalid account ID.");
   }
   return pluginDataDir("accounts", id, "home");
 }
 
 function writeShadowLinks(home: string, accountId: string): void {
-  const real = homedir();
+  try {
+    const real = homedir();
 
-  mkdirSync(home, { recursive: true });
-  mirrorDir(home, real, HOME_MIRROR);
+    mkdirSync(home, { recursive: true });
+    mirrorDir(home, real, HOME_MIRROR);
 
-  const gemini = join(home, GEMINI_DIR);
-  mkdirSync(gemini, { recursive: true });
-  for (const link of GEMINI_LINKS) {
-    linkEntry(join(gemini, ...link.path), join(real, ...link.target), link.kind);
+    const gemini = join(home, GEMINI_DIR);
+    mkdirSync(gemini, { recursive: true });
+    for (const link of GEMINI_LINKS) {
+      linkEntry(join(gemini, ...link.path), join(real, ...link.target), link.kind);
+    }
+    syncSettingsFile(home);
+    ensureAccountKeychain(home, accountId);
+  } catch (error) {
+    if (error instanceof AccountError) throw error;
+    throw new AccountError(
+      "Failed to prepare the Antigravity account shadow home. Check filesystem permissions and available disk space.",
+    );
   }
-  syncSettingsFile(home);
-  ensureAccountKeychain(home, accountId);
 }
 
 const SECURITY = "/usr/bin/security";
@@ -336,6 +359,22 @@ function ensureAccountKeychain(home: string, accountId: string): void {
   }
 }
 
+function writeFileAtomic(targetPath: string, data: Buffer | string): void {
+  mkdirSync(dirname(targetPath), { recursive: true });
+  const temp = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, data);
+    renameSync(temp, targetPath);
+  } catch (error) {
+    try {
+      rmSync(temp, { force: true });
+    } catch {
+      // Best-effort temp cleanup.
+    }
+    throw error;
+  }
+}
+
 function syncSettingsFile(home: string): void {
   const targetPath = join(home, GEMINI_DIR, SETTINGS_RELATIVE);
   const current = statOrNull(targetPath);
@@ -346,12 +385,12 @@ function syncSettingsFile(home: string): void {
     } catch {
       // Dangling symlink; nothing to copy from it.
     }
-    rmSync(targetPath, { force: true });
     if (content !== null) {
-      mkdirSync(dirname(targetPath), { recursive: true });
-      writeFileSync(targetPath, content);
+      // Atomic rename replaces the symlink itself without following it.
+      writeFileAtomic(targetPath, content);
       return;
     }
+    rmSync(targetPath, { force: true });
   } else if (current) {
     return;
   }
@@ -362,8 +401,7 @@ function syncSettingsFile(home: string): void {
   } catch {
     return;
   }
-  mkdirSync(dirname(targetPath), { recursive: true });
-  writeFileSync(targetPath, seed);
+  writeFileAtomic(targetPath, seed);
 }
 
 function linkEntry(linkPath: string, target: string, kind: "dir" | "file"): void {
@@ -410,7 +448,7 @@ function mirrorDir(shadow: string, real: string, spec: MirrorSpec): void {
 
 function requireStoredAccount(id: string): Account {
   const account = readAccounts().accounts.find((candidate) => candidate.id === id);
-  if (!account) throw new Error("Unknown account.");
+  if (!account) throw new AccountError("Unknown account.");
   return account;
 }
 
@@ -453,18 +491,18 @@ function readStateFile(): { active: string; accounts: unknown[] } {
 
 function writeState(state: AccountsState): void {
   const statePath = pluginDataDir("accounts.json");
-  mkdirSync(dirname(statePath), { recursive: true });
-  const temp = `${statePath}.${process.pid}.${randomUUID()}.tmp`;
-  writeFileSync(
-    temp,
-    `${JSON.stringify(
-      { version: STATE_VERSION, active: state.active, accounts: state.accounts },
-      null,
-      2,
-    )}\n`,
-    "utf8",
-  );
-  renameSync(temp, statePath);
+  const payload = `${JSON.stringify(
+    { version: STATE_VERSION, active: state.active, accounts: state.accounts },
+    null,
+    2,
+  )}\n`;
+  try {
+    writeFileAtomic(statePath, payload);
+  } catch {
+    throw new AccountError(
+      "Failed to save Antigravity account state. Check filesystem permissions and available disk space.",
+    );
+  }
 }
 
 function statOrNull(filePath: string, follow = false): Stats | null {

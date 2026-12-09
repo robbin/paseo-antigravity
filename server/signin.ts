@@ -1,8 +1,19 @@
 import { execFile } from "node:child_process";
-import { accessSync, chmodSync, constants, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, hostname } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import {
+  AccountError,
   DEFAULT_ACCOUNT_ID,
   accountHome,
   accountKeychainPath,
@@ -29,15 +40,15 @@ export interface SignInOptions {
 
 function requireSignInHome(id: string): string {
   if (id === DEFAULT_ACCOUNT_ID) {
-    throw new Error(
+    throw new AccountError(
       "The Default account uses the real home directory; run agy directly in a terminal to sign in.",
     );
   }
   if (!readAccounts().accounts.some((account) => account.id === id)) {
-    throw new Error("Unknown account.");
+    throw new AccountError("Unknown account.");
   }
   const home = accountHome(id);
-  if (home === null) throw new Error("Unknown account.");
+  if (home === null) throw new AccountError("Unknown account.");
   return home;
 }
 
@@ -109,9 +120,22 @@ export async function launchSignIn(id: string, options: SignInOptions = {}): Pro
   if (platform !== "darwin") return { launched: false, host, command };
 
   const file = join(pluginDataDir("accounts", id), "sign-in.command");
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, signInScript(home, binary), { mode: 0o700 });
-  chmodSync(file, 0o700);
+  const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(temp, signInScript(home, binary), { mode: 0o700 });
+    chmodSync(temp, 0o700);
+    renameSync(temp, file);
+  } catch {
+    try {
+      rmSync(temp, { force: true });
+    } catch {
+      // Best-effort temp cleanup.
+    }
+    throw new AccountError(
+      "Failed to prepare the Antigravity sign-in launcher script. Check filesystem permissions and available disk space.",
+    );
+  }
   try {
     await open(file);
     return { launched: true, host, command };

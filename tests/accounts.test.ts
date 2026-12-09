@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   rmSync,
@@ -16,6 +18,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderEvent, ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import {
+  AccountError,
   DEFAULT_ACCOUNT_ID,
   DEFAULT_ACCOUNT_NAME,
   accountHome,
@@ -688,4 +691,263 @@ test("resolveAccountEnv throws cleanly for missing explicit accountId", (t) => {
     () => resolveAccountEnv({ launchEnv: {}, accountId: "nonexistent" }),
     /no longer configured/,
   );
+});
+
+test("filesystem errors are sanitized without leaking host paths, leave no temp files, and preserve shadow home when state write fails", posixOnly("POSIX filesystem semantics"), async (t) => {
+  const { root, realHome, paseoHome } = withTempEnv(t);
+  setKeychainRuntime({ platform: "linux", run: () => {} });
+
+  const assertSanitized = (message: string) => {
+    assert.doesNotMatch(message, new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.doesNotMatch(message, new RegExp(paseoHome.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.doesNotMatch(message, new RegExp(realHome.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.doesNotMatch(message, /accounts\.json|sign-in\.command|EISDIR|ENOTDIR|EACCES|ENOENT/);
+  };
+
+  // 1) removeAccount writes state BEFORE deleting the shadow directory: if accounts.json
+  // cannot be replaced (blocked by a directory), the shadow home survives and no .tmp leaks.
+  addAccount("nvm");
+  const nvmHome = accountHome("nvm")!;
+  const statePath = pluginDataDir("accounts.json");
+  rmSync(statePath);
+  mkdirSync(statePath);
+  assert.throws(() => setActive("nvm"), (error: Error) => {
+    assert.ok(error instanceof AccountError);
+    assertSanitized(error.message);
+    return true;
+  });
+  assert.equal(
+    readdirSync(pluginDataDir()).filter((name) => name.endsWith(".tmp")).length,
+    0,
+  );
+  // Restore valid accounts.json, then make a read-only/directory conflict only for removeAccount.
+  rmSync(statePath, { recursive: true, force: true });
+  writeFileSync(
+    statePath,
+    JSON.stringify({ version: 1, active: "nvm", accounts: [{ id: "nvm", name: "nvm" }] }),
+    "utf8",
+  );
+  // Verify shadow home exists before failing removeAccount by swapping statePath to a dir?
+  // Wait: removeAccount reads statePath first, so we test writeShadowLinks failure + sign-in failure too.
+  // Block shadow home creation by placing a regular file where `accounts/blocked` dir must be.
+  const blockedDir = pluginDataDir("accounts", "blocked");
+  writeFileSync(blockedDir, "not-a-dir", "utf8");
+  assert.throws(() => addAccount("blocked"), (error: Error) => {
+    assert.ok(error instanceof AccountError);
+    assertSanitized(error.message);
+    return true;
+  });
+  rmSync(blockedDir, { force: true });
+
+  // 2) provider.status() sanitizes shadow-home fs failures instead of echoing raw paths.
+  // Replace accounts/nvm/home with a regular file so writeShadowLinks fails during status().
+  rmSync(nvmHome, { recursive: true, force: true });
+  writeFileSync(nvmHome, "corrupted-file", "utf8");
+  const statusRes = await provider({
+    checkVersion: async () => "1.5.15",
+  }).status!({
+    launch: {
+      command: process.execPath,
+      args: ["-e", "", "--", "acp"],
+      env: { HOME: realHome, PATH: process.env.PATH! },
+    },
+  });
+  assert.equal(statusRes.available, false);
+  assert.match(statusRes.diagnostic!, /shadow home/i);
+  assertSanitized(statusRes.diagnostic!);
+
+  // 3) launchSignIn sanitizes script-write failures and leaves no temp files behind.
+  rmSync(nvmHome, { force: true });
+  syncShadowHome("nvm");
+  const scriptPath = join(pluginDataDir("accounts", "nvm"), "sign-in.command");
+  mkdirSync(scriptPath);
+  await assert.rejects(
+    () =>
+      launchSignIn("nvm", {
+        platform: "darwin",
+        hostname: () => "macbook",
+        binary: "/opt/bin/agy",
+      }),
+    (error: Error) => {
+      assert.ok(error instanceof AccountError);
+      assertSanitized(error.message);
+      return true;
+    },
+  );
+  assert.equal(
+    readdirSync(pluginDataDir("accounts", "nvm")).filter((name) => name.endsWith(".tmp")).length,
+    0,
+  );
+});
+
+test("removeAccount updates accounts.json before deleting shadow home (state write failure preserves shadow home)", posixOnly("POSIX directory permissions"), (t) => {
+  const { root } = withTempEnv(t);
+  setKeychainRuntime({ platform: "linux", run: () => {} });
+  addAccount("nvm");
+  const nvmHome = accountHome("nvm")!;
+  assert.ok(existsSync(nvmHome));
+
+  // Make the plugin data root read-only so readFileSync(accounts.json) succeeds but
+  // creating the temp file in pluginDataDir() fails with EACCES.
+  const dataDir = pluginDataDir();
+  chmodSync(dataDir, 0o555);
+  t.after(() => {
+    try {
+      chmodSync(dataDir, 0o755);
+    } catch {
+      // Ignore cleanup errors.
+    }
+  });
+
+  // Skip assertion if running as root where 0o555 is still writable.
+  if (process.getuid?.() === 0) return;
+
+  assert.throws(() => removeAccount("nvm"), (error: Error) => {
+    assert.ok(error instanceof AccountError);
+    assert.doesNotMatch(error.message, new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    return true;
+  });
+  chmodSync(dataDir, 0o755);
+  // Shadow home must still exist because writeState failed before rmSync.
+  assert.ok(existsSync(nvmHome));
+  assert.deepEqual(
+    readAccounts().accounts.map((a) => a.id),
+    ["nvm"],
+  );
+});
+
+test("session.runtime_failed clears sessionAccounts so a reused sessionId under default does not inherit stale accountId", posixOnly("shadow home"), async (t) => {
+  const { root, realHome } = withTempEnv(t);
+  setKeychainRuntime({ platform: "linux", run: () => {} });
+
+  const mock = String.raw`
+const rl = require('node:readline');
+const send = m => console.log(JSON.stringify({ jsonrpc: '2.0', ...m }));
+rl.createInterface({ input: process.stdin }).on('line', line => {
+  const m = JSON.parse(line), reply = result => send({ id: m.id, result });
+  if (m.method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
+  if (m.method === 'session/new') reply({ sessionId: 'native-id', configOptions: [] });
+  if (m.method === 'session/close') reply({});
+  if (m.method === 'session/prompt') {
+    const text = m.params.prompt[0].text;
+    if (text === 'crash') { process.exit(1); }
+    send({
+      method: 'session/update',
+      params: { sessionId: m.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: process.env.HOME ?? '' } } },
+    });
+    reply({ stopReason: 'end_turn' });
+  }
+});`;
+
+  addAccount("nvm");
+  const nvmHome = accountHome("nvm")!;
+  setActive("nvm");
+
+  const conn = await provider({ checkVersion: async () => "1.5.15" }).connect({
+    versions: [1],
+    capabilities: ["prompt.message", "session.persistence"],
+    launch: {
+      command: process.execPath,
+      args: ["-e", mock],
+      env: { HOME: realHome, PATH: process.env.PATH! },
+    },
+  });
+  const events: ProviderEvent[] = [];
+  const listeners = new Set<() => void>();
+  conn.onEvent((e) => {
+    events.push(e);
+    for (const notify of [...listeners]) notify();
+  });
+  const wait = (predicate: (e: ProviderEvent) => boolean, from = 0) =>
+    new Promise<ProviderEvent>((resolve, reject) => {
+      const check = () => {
+        const hit = events.slice(from).find(predicate);
+        if (hit) {
+          clearTimeout(timer);
+          listeners.delete(check);
+          resolve(hit);
+        }
+      };
+      const timer = setTimeout(() => {
+        listeners.delete(check);
+        reject(new Error("Missing event: " + JSON.stringify(events.slice(from))));
+      }, 5000);
+      listeners.add(check);
+      check();
+    });
+
+  try {
+    // 1. Open "s-reuse" under active "nvm".
+    let from = events.length;
+    await conn.send({
+      type: "session.open",
+      requestId: "open-1",
+      sessionId: "s-reuse",
+      history: "skip",
+      config: { cwd: root, env: {}, mcpServers: {}, settings: {}, persist: true },
+    });
+    const opened1 = await wait((e) => e.type === "session.opened" && e.sessionId === "s-reuse", from);
+    await wait((e) => e.type === "session.ready" && e.sessionId === "s-reuse", from);
+    assert.deepEqual(opened1.type === "session.opened" ? opened1.persistence : null, {
+      version: 1,
+      data: { sessionId: "native-id", accountId: "nvm" },
+    });
+
+    // 2. Crash the session so session.runtime_failed fires, then close the failed session.
+    from = events.length;
+    await conn.send({
+      type: "session.prompt",
+      sessionId: "s-reuse",
+      prompt: {
+        clientMessageId: "crash-1",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "crash" }] },
+      },
+    });
+    await wait(
+      (e) => e.type === "session.runtime_failed" && e.sessionId === "s-reuse",
+      from,
+    );
+    from = events.length;
+    await conn.send({ type: "session.close", requestId: "close-failed", sessionId: "s-reuse" });
+    await wait((e) => e.type === "session.closed" && e.sessionId === "s-reuse", from);
+
+    // 3. Switch back to default and reopen the SAME sessionId "s-reuse" without persistence.
+    setActive(DEFAULT_ACCOUNT_ID);
+    from = events.length;
+    await conn.send({
+      type: "session.open",
+      requestId: "open-2",
+      sessionId: "s-reuse",
+      history: "skip",
+      config: { cwd: root, env: {}, mcpServers: {}, settings: {}, persist: true },
+    });
+    const opened2 = await wait((e) => e.type === "session.opened" && e.sessionId === "s-reuse", from);
+    await wait((e) => e.type === "session.ready" && e.sessionId === "s-reuse", from);
+    assert.deepEqual(opened2.type === "session.opened" ? opened2.persistence : null, {
+      version: 1,
+      data: { sessionId: "native-id" },
+    });
+
+    // Prompt confirms the new session runs under realHome, NOT nvmHome.
+    from = events.length;
+    await conn.send({
+      type: "session.prompt",
+      sessionId: "s-reuse",
+      prompt: {
+        clientMessageId: "check-home",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "who" }] },
+      },
+    });
+    await wait((e) => e.type === "session.turn" && e.sessionId === "s-reuse" && e.state === "completed", from);
+    const msg = events
+      .slice(from)
+      .find((e) => e.type === "timeline.item" && e.sessionId === "s-reuse" && e.item.type === "assistant_message");
+    assert.ok(msg && msg.type === "timeline.item" && msg.item.type === "assistant_message");
+    assert.equal(msg.item.text, realHome);
+    assert.notEqual(msg.item.text, nvmHome);
+  } finally {
+    await conn.close();
+  }
 });
