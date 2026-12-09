@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,6 +37,14 @@ test("provider identity options are independent and leave defaults unchanged", (
 });
 
 test("custom wrapper supports inspect, status, connected turns and session usage without bypassing hardening", { timeout: 20000 }, async (t) => {
+  const prevPaseoHome = process.env.PASEO_HOME;
+  const paseoHome = mkdtempSync(join(tmpdir(), "paseo-custom-test-"));
+  process.env.PASEO_HOME = paseoHome;
+  t.after(() => {
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    rmSync(paseoHome, { recursive: true, force: true });
+  });
   const dir = await mkdtemp(join(tmpdir(), "agy-custom-provider-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const log = join(dir, "wrapper.jsonl");
@@ -106,12 +115,13 @@ test("custom wrapper supports inspect, status, connected turns and session usage
 
   const usage = new Usage();
   t.after(() => usage.dispose());
-  const source = usage.registration();
+  const source = usage.registration(CUSTOM_PROVIDER_ID);
+  const defaultSource = usage.registration();
   const scope = { kind: "session" as const, provider: CUSTOM_PROVIDER_ID, launch, env: {} };
   const accounts = await source.discover(scope);
   assert.equal(accounts.length, 1);
   assert.deepEqual(accounts, await source.discover({ kind: "global", launch }));
-  assert.deepEqual(accounts, await source.discover({ ...scope, provider: DEFAULT_PROVIDER_ID }));
+  assert.deepEqual(accounts, await defaultSource.discover({ ...scope, provider: DEFAULT_PROVIDER_ID }));
   const report = await source.fetch(accounts[0]!.input);
   assert.equal(report.status, "available");
   if (report.status === "available") assert.equal(report.windows[0]?.usedPct, 48);

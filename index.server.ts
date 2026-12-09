@@ -33,6 +33,7 @@ export default function contribute(server: PluginServerContext) {
   const mcpProxyStore = createMcpProxySettingsStore(server.registerSettings(mcpLazyProxySettings));
 
   server.registerUsageSource(usage.registration());
+  server.registerUsageSource(usage.registration(CUSTOM_PROVIDER_ID));
   server.registerProvider(provider({ settingsStore, mcpProxyStore }));
   server.registerProvider(
     provider({

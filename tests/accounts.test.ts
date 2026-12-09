@@ -648,41 +648,81 @@ test("Usage source discovers and fetches active account shadow HOME while respec
   assert.equal(defaultDiscovered.length, 1);
   assert.equal(defaultDiscovered[0]!.label, undefined);
 
-  // Switch active to "nvm": distinct key, labeled "nvm", fetches with HOME = nvmHome.
+  // Adding "nvm": global discovery returns both Default and "nvm" with distinct keys and labels.
   addAccount("nvm");
   setActive("nvm");
   const nvmHome = accountHome("nvm")!;
 
-  const nvmDiscovered = await source.discover({ kind: "global", launch: baseLaunch });
-  assert.equal(nvmDiscovered.length, 1);
-  assert.equal(nvmDiscovered[0]!.label, "nvm");
-  assert.notEqual(nvmDiscovered[0]!.key, defaultDiscovered[0]!.key);
+  const multiDiscovered = await source.discover({ kind: "global", launch: baseLaunch });
+  assert.equal(multiDiscovered.length, 2);
+  assert.equal(multiDiscovered[0]!.label, "Default");
+  assert.equal(multiDiscovered[0]!.key, defaultDiscovered[0]!.key);
+  const nvmDiscovered = multiDiscovered[1]!;
+  assert.equal(nvmDiscovered.label, "nvm");
+  assert.notEqual(nvmDiscovered.key, defaultDiscovered[0]!.key);
 
-  const report = await source.fetch(nvmDiscovered[0]!.input);
+  const report = await source.fetch(nvmDiscovered.input);
   assert.equal(report.status, "available");
   if (report.status === "available") {
     assert.equal(report.windows[0]?.label, `Gemini · ${nvmHome}`);
   }
 
-  // Explicit custom HOME on launch or session env is respected even while "nvm" is active.
-  const customHome = join(root, "custom-usage-home");
-  const customDiscovered = await source.discover({
+  // Session discovery still resolves only the active/requested account.
+  const sessionDiscovered = await source.discover({
     kind: "session",
-    provider: CUSTOM_PROVIDER_ID,
-    launch: { ...baseLaunch, env: { HOME: customHome } },
+    provider: "better-paseo-antigravity",
+    launch: baseLaunch,
     env: {},
   });
+  assert.equal(sessionDiscovered.length, 1);
+  assert.equal(sessionDiscovered[0]!.key, nvmDiscovered.key);
+
+  // When Default is active and >1 accounts exist, session discovery labels it "Default" consistently.
+  setActive("default");
+  const defaultSessionDiscovered = await source.discover({
+    kind: "session",
+    provider: "better-paseo-antigravity",
+    launch: baseLaunch,
+    env: {},
+  });
+  assert.equal(defaultSessionDiscovered.length, 1);
+  assert.equal(defaultSessionDiscovered[0]!.label, "Default");
+  assert.equal(defaultSessionDiscovered[0]!.key, defaultDiscovered[0]!.key);
+  setActive("nvm");
+
+  // Explicit custom HOME on launch or session env is respected even while "nvm" is active.
+  const customHome = join(root, "custom-usage-home");
+  const customSource = usage.registration(CUSTOM_PROVIDER_ID);
+  const customDiscovered = await customSource.discover({
+    kind: "global",
+    launch: { ...baseLaunch, env: { HOME: customHome } },
+  });
+  assert.equal(customDiscovered.length, 1);
   assert.equal(customDiscovered[0]!.label, undefined);
-  assert.notEqual(customDiscovered[0]!.key, nvmDiscovered[0]!.key);
-  const customReport = await source.fetch(customDiscovered[0]!.input);
+  assert.notEqual(customDiscovered[0]!.key, nvmDiscovered.key);
+  const customReport = await customSource.fetch(customDiscovered[0]!.input);
   assert.equal(customReport.status, "available");
   if (customReport.status === "available") {
     assert.equal(customReport.windows[0]?.label, `Gemini · ${customHome}`);
   }
 
+  // Wrapper-only custom provider (no explicit HOME/ANTIGRAVITY_HOME) skips global discovery to avoid duplicates.
+  assert.deepEqual(await customSource.discover({ kind: "global", launch: baseLaunch }), []);
+
+  // Explicit ANTIGRAVITY_HOME does not fan out multi-account entries or collide on key.
+  const agyHome = join(root, "explicit-agy-home");
+  const agyDiscovered = await source.discover({
+    kind: "global",
+    launch: { ...baseLaunch, env: { ...baseLaunch.env, ANTIGRAVITY_HOME: agyHome } },
+  });
+  assert.equal(agyDiscovered.length, 1);
+  assert.equal(agyDiscovered[0]!.label, undefined);
+  assert.notEqual(agyDiscovered[0]!.key, defaultDiscovered[0]!.key);
+  assert.notEqual(agyDiscovered[0]!.key, nvmDiscovered.key);
+
   // Removing "nvm" causes subsequent fetch of the stale locator to fail cleanly.
   removeAccount("nvm");
-  await assert.rejects(() => source.fetch(nvmDiscovered[0]!.input), /no longer configured/);
+  await assert.rejects(() => source.fetch(nvmDiscovered.input), /no longer configured/);
 });
 
 test("resolveAccountEnv throws cleanly for missing explicit accountId", (t) => {

@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type {
   PluginServerContext,
   PluginSettings,
@@ -23,7 +26,15 @@ import {
   type usageQuotaSettingsSchema,
 } from "../shared/settings.ts";
 
-test("contribute registers shared host settings, usage, account RPCs, and default plus opt-in ACP providers", async () => {
+test("contribute registers shared host settings, usage, account RPCs, and default plus opt-in ACP providers", async (t) => {
+  const prevPaseoHome = process.env.PASEO_HOME;
+  const paseoHome = mkdtempSync(join(tmpdir(), "paseo-contribute-test-"));
+  process.env.PASEO_HOME = paseoHome;
+  t.after(() => {
+    if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevPaseoHome;
+    rmSync(paseoHome, { recursive: true, force: true });
+  });
   const providers: ProviderRegistration[] = [];
   const usageSources: UsageSourceRegistration[] = [];
   const registeredSettings: SettingsDefinition[] = [];
@@ -125,33 +136,52 @@ test("contribute registers shared host settings, usage, account RPCs, and defaul
   const listed = accountsList.output.parse(await rpcHandlers.get(accountsList.name)!({}));
   assert.equal(listed.accounts[0]?.id, "default");
 
-  assert.equal(usageSources.length, 1);
+  assert.equal(usageSources.length, 2);
   const usageSource = usageSources[0]!;
   assert.equal(usageSource.id, "better-paseo-antigravity");
   assert.equal(usageSource.label, "Better Paseo Antigravity");
   assert.equal(usageSource.provider, "better-paseo-antigravity");
-  assert.deepEqual(usageSource.providers, [registration.id, custom.id]);
+  assert.deepEqual(usageSource.providers, [registration.id]);
+  const customUsageSource = usageSources[1]!;
+  assert.equal(customUsageSource.id, "better-paseo-antigravity-custom");
+  assert.equal(customUsageSource.label, "Better Paseo Antigravity (Custom)");
+  assert.equal(customUsageSource.provider, "better-paseo-antigravity-custom");
+  assert.deepEqual(customUsageSource.providers, [custom.id]);
 
   // Enabled by default -> discovers launch; toggling usage-quota off disables discovery immediately.
   const launch = { command: process.execPath, args: ["acp"], env: {} };
   const initialAccounts = await usageSource.discover({ kind: "global", launch });
   assert.equal(initialAccounts.length, 1);
-  for (const { id } of providers) {
-    // Same account/launch deduplicates across global and both session providers.
-    assert.deepEqual(
-      await usageSource.discover({ kind: "session", provider: id, env: {}, launch }),
-      initialAccounts,
-    );
-  }
+  assert.deepEqual(
+    await usageSource.discover({ kind: "session", provider: registration.id, env: {}, launch }),
+    initialAccounts,
+  );
+  assert.deepEqual(
+    await usageSource.discover({ kind: "session", provider: custom.id, env: {}, launch }),
+    [],
+  );
+  assert.deepEqual(
+    await customUsageSource.discover({ kind: "session", provider: custom.id, env: {}, launch }),
+    initialAccounts,
+  );
+  assert.deepEqual(
+    await customUsageSource.discover({ kind: "session", provider: registration.id, env: {}, launch }),
+    [],
+  );
   assert.deepEqual(
     await usageSource.discover({ kind: "session", provider: "other", env: {}, launch }),
     [],
   );
   emitUsageState!({ status: "ready", revision: "rev-2", values: { enabled: false } });
   assert.deepEqual(await usageSource.discover({ kind: "global", launch }), []);
+  assert.deepEqual(await customUsageSource.discover({ kind: "global", launch }), []);
   for (const { id } of providers) {
     assert.deepEqual(
       await usageSource.discover({ kind: "session", provider: id, env: {}, launch }),
+      [],
+    );
+    assert.deepEqual(
+      await customUsageSource.discover({ kind: "session", provider: id, env: {}, launch }),
       [],
     );
   }

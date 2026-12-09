@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +21,14 @@ import {
 } from "../shared/settings.ts";
 
 const fixture = fileURLToPath(new URL("./fixture.mjs", import.meta.url));
+const isolatedPaseoHome = mkdtempSync(join(tmpdir(), "paseo-usage-test-"));
+const prevPaseoHome = process.env.PASEO_HOME;
+process.env.PASEO_HOME = isolatedPaseoHome;
+test.after(() => {
+  if (prevPaseoHome === undefined) delete process.env.PASEO_HOME;
+  else process.env.PASEO_HOME = prevPaseoHome;
+  rmSync(isolatedPaseoHome, { recursive: true, force: true });
+});
 
 // Synthetic privacy sentinels, never real account data or authorization links.
 const privateDetail =
@@ -144,7 +153,7 @@ test("usage source discovers account and parses official multi-group usage forma
   assert.equal(p.label, "Better Paseo Antigravity");
   assert.equal(s.id, p.id);
   assert.equal(s.provider, p.id);
-  assert.deepEqual(s.providers, [p.id, "better-paseo-antigravity-custom"]);
+  assert.deepEqual(s.providers, [p.id]);
   assert.equal(s.label, p.label);
   assert.equal("refresh" in s, false);
 

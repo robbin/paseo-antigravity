@@ -4,10 +4,11 @@ import { z } from "zod";
 import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import {
-  hashAccountKey,
   toneFromUsedPct,
   unavailable,
   windowFromUsedPct,
+  hashAccountKey,
+  type UsageAccount,
   type UsageReport,
   type UsageSourceRegistration,
 } from "@getpaseo/plugin/server/usage";
@@ -15,9 +16,13 @@ import { stopProcessGroup } from "./process-group";
 import { CUSTOM_PROVIDER_ID, DEFAULT_PROVIDER_ID } from "./provider";
 import {
   DEFAULT_ACCOUNT_ID,
+  DEFAULT_ACCOUNT_NAME,
+  hasExplicitHome,
+  listAccounts,
   readAccounts,
   resolveAccountEnv,
   syncShadowHome,
+  type ResolvedAccountEnv,
 } from "./accounts";
 import type { UsageSettingsSnapshot, UsageSettingsStore } from "./settings-store";
 
@@ -148,6 +153,13 @@ function directoryArgs(args: readonly string[]): string[] {
 function resetTime(value: string | null | undefined): string | null {
   const timestamp = value == null ? NaN : Date.parse(value);
   return Number.isFinite(timestamp) && timestamp > 0 ? value! : null;
+}
+
+function hasExplicitAccountHome(env: Readonly<Record<string, string>>): boolean {
+  return (
+    hasExplicitHome(env) ||
+    (typeof env.ANTIGRAVITY_HOME === "string" && env.ANTIGRAVITY_HOME.length > 0)
+  );
 }
 
 function accountKey(env: ProviderLaunch["env"]): string {
@@ -496,45 +508,89 @@ export class Usage {
     });
   }
 
-  registration(): UsageSourceRegistration {
+  registration(providerId: string = DEFAULT_PROVIDER_ID): UsageSourceRegistration {
+    const isCustom = providerId === CUSTOM_PROVIDER_ID;
+    const toUsageAccount = (
+      baseLaunch: ProviderLaunch,
+      resolved: ResolvedAccountEnv,
+      hasMultipleAccounts: boolean,
+    ): UsageAccount => {
+      const launch: ProviderLaunch = {
+        ...baseLaunch,
+        env: resolved.env,
+      };
+      const directories = directoryArgs(launch.args);
+      const key = directories.length
+        ? hashAccountKey(JSON.stringify([accountKey(launch.env), directories]))
+        : accountKey(launch.env);
+      const locator = hashAccountKey(JSON.stringify([launch, resolved.accountId ?? null]));
+      this.rememberLaunch(locator, { launch, accountId: resolved.accountId });
+      const label =
+        resolved.accountName ??
+        (resolved.accountId === DEFAULT_ACCOUNT_ID && hasMultipleAccounts
+          ? DEFAULT_ACCOUNT_NAME
+          : undefined);
+      return {
+        key,
+        ...(label ? { label } : {}),
+        input: { launch: locator, generation: this.generation },
+      };
+    };
+
     return {
-      id: DEFAULT_PROVIDER_ID,
-      label: "Better Paseo Antigravity",
+      id: providerId,
+      label: isCustom ? "Better Paseo Antigravity (Custom)" : "Better Paseo Antigravity",
       icon: "icon.svg",
       input,
-      provider: DEFAULT_PROVIDER_ID,
-      providers: [DEFAULT_PROVIDER_ID, CUSTOM_PROVIDER_ID],
+      provider: providerId,
+      providers: [providerId],
       discover: async (scope) => {
         await this.ensureSettingsLoaded();
         // Synchronous snapshot read after the final await: zero microtask gap before return.
         const snapshot = this.currentSnapshotSync();
         if (!snapshot || !isAllowedSnapshot(snapshot)) return [];
-        if (scope.kind === "session" &&
-            scope.provider !== DEFAULT_PROVIDER_ID && scope.provider !== CUSTOM_PROVIDER_ID)
+        if (scope.kind === "session" && scope.provider !== providerId) {
           return [];
+        }
         if (!scope.launch) return [];
+
+        const hasExplicitLaunchHome = hasExplicitAccountHome(scope.launch.env);
+        const hasDirectoryArgs = directoryArgs(scope.launch.args).length > 0;
+        if (isCustom && scope.kind === "global" && !hasExplicitLaunchHome && !hasDirectoryArgs) {
+          // A wrapper-only custom provider shares the default account store, so skip global
+          // discovery to avoid duplicating the default source's accounts.
+          return [];
+        }
+
+        const accounts = listAccounts();
+        const hasMultipleAccounts = accounts.length > 1;
+        if (
+          !isCustom &&
+          scope.kind === "global" &&
+          !hasExplicitLaunchHome &&
+          !hasDirectoryArgs &&
+          hasMultipleAccounts
+        ) {
+          return accounts.flatMap((account) => {
+            try {
+              const resolved = resolveAccountEnv({
+                launchEnv: scope.launch!.env,
+                accountId: account.id,
+                sync: false,
+              });
+              return [toUsageAccount(scope.launch!, resolved, true)];
+            } catch {
+              return [];
+            }
+          });
+        }
+
         const resolved = resolveAccountEnv({
           launchEnv: scope.launch.env,
           sessionEnv: scope.kind === "session" ? scope.env : undefined,
           sync: false,
         });
-        const launch: ProviderLaunch = {
-          ...scope.launch,
-          env: resolved.env,
-        };
-        const directories = directoryArgs(launch.args);
-        const key = directories.length
-          ? hashAccountKey(JSON.stringify([accountKey(launch.env), directories]))
-          : accountKey(launch.env);
-        const locator = hashAccountKey(JSON.stringify(launch));
-        this.rememberLaunch(locator, { launch, accountId: resolved.accountId });
-        return [
-          {
-            key,
-            ...(resolved.accountName ? { label: resolved.accountName } : {}),
-            input: { launch: locator, generation: this.generation },
-          },
-        ];
+        return [toUsageAccount(scope.launch, resolved, hasMultipleAccounts)];
       },
       fetch: async (value) => {
         await this.ensureSettingsLoaded();

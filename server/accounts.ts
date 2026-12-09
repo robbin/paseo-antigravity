@@ -253,11 +253,18 @@ export function resolveAccountEnv(options: {
   const realHome = options.realHome ?? homedir();
   const merged = { ...launchEnv, ...sessionEnv };
 
-  // Session-level HOME or an explicit non-default launch HOME (e.g. custom provider config) wins.
-  if (typeof sessionEnv?.HOME === "string" && sessionEnv.HOME.length > 0) {
+  // Session-level HOME/ANTIGRAVITY_HOME or an explicit non-default launch HOME/ANTIGRAVITY_HOME
+  // (e.g. custom provider config) wins over plugin-managed shadow homes.
+  if (
+    (typeof sessionEnv?.HOME === "string" && sessionEnv.HOME.length > 0) ||
+    (typeof sessionEnv?.ANTIGRAVITY_HOME === "string" && sessionEnv.ANTIGRAVITY_HOME.length > 0)
+  ) {
     return { env: merged };
   }
-  if (hasExplicitHome(launchEnv, realHome)) {
+  if (
+    hasExplicitHome(launchEnv, realHome) ||
+    (typeof launchEnv.ANTIGRAVITY_HOME === "string" && launchEnv.ANTIGRAVITY_HOME.length > 0)
+  ) {
     return { env: merged };
   }
 
