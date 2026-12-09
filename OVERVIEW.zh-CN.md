@@ -68,7 +68,7 @@ MCP 调用在名称无歧义时标明服务器和工具；原生 `call_mcp_tool`
 - 系统：macOS、Linux 或 Windows（Windows 上用 Job Object 代替 POSIX 进程组清理）。
 - Paseo：`>=0.17.3`。
 - Antigravity CLI：守护进程所在主机已安装并登录官方 `agy` 1.5.15 及以上版本（建议使用 1.5.16，以获得官方对子代理审批与提问转发的修复）。
-- 插件设置（可选）：按守护进程主机保存于 Settings → Plugins → Better Paseo Antigravity，包含三份独立配置：`usage-quota`（默认开启，在「主机 → 使用情况 → 套餐用量」中按需通过官方 `agy -p /usage --output-format json` 展示配额，可实时关闭）与 `stall-recovery`（SSE 静默自动恢复，默认关闭，开启后可配置静默检测时间 `10–3600` 秒默认 `300` 秒、最大续接重试次数 `0–10` 次默认 `3` 次，`0` 表示仅自动中断不续接）。上述两份配置修改实时生效，无需重载插件。第三份 `mcp-lazy-proxy` 为默认关闭的 MCP 延迟代理及其可编辑直出名单，仅对新建或重新连接的会话生效。
+- 插件设置（可选）：按守护进程主机保存于 Settings → Plugins → Better Paseo Antigravity，包含四份独立配置：`usage-quota`（默认开启，在「主机 → 使用情况 → 套餐用量」中按需通过官方 `agy -p /usage --output-format json` 展示配额，可实时关闭）、`stall-recovery`（SSE 静默自动恢复，默认关闭，开启后可配置静默检测时间 `10–3600` 秒默认 `300` 秒、最大续接重试次数 `0–10` 次默认 `3` 次，`0` 表示仅自动中断不续接）与 `crash-recovery`（ACP 进程意外退出自动恢复，默认关闭，开启后在活跃轮次遇到 `agy acp` 意外退出时按指数退避通过 `session/load` 重新加载同一会话并发送防重续接，最大自动重连次数 `1–10` 次默认 `3` 次）。上述三份配置修改实时生效，无需重载插件。第四份 `mcp-lazy-proxy` 为默认关闭的 MCP 延迟代理及其可编辑直出名单，仅对新建或重新连接的会话生效。
 
 Provider 状态检查会在共享的约 95 秒冷启动预算内校验 `agy` CLI 版本并完成 ACP 握手，遇到已知登录失败时会返回诊断信息且不输出授权 URL。账号资格与模型权限仍在实际打开会话时校验。
 

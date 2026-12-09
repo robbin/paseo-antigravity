@@ -4,6 +4,7 @@ import { registerHooks } from "node:module";
 import React, { type ReactElement, type ReactNode } from "react";
 import type { PluginSurfaceProps, SettingsState } from "@getpaseo/plugin/client";
 import type {
+  crashRecoverySettingsSchema,
   mcpLazyProxySettingsSchema,
   stallRecoverySettingsSchema,
   usageQuotaSettingsSchema,
@@ -11,12 +12,14 @@ import type {
 
 // Shared harness state bridged to mocked client modules registered via Node module hooks.
 type MockRecoveryState = SettingsState<typeof stallRecoverySettingsSchema>;
+type MockCrashState = SettingsState<typeof crashRecoverySettingsSchema>;
 type MockUsageState = SettingsState<typeof usageQuotaSettingsSchema>;
 type MockMcpState = SettingsState<typeof mcpLazyProxySettingsSchema>;
 interface ClientHarness {
   settingsState: MockRecoveryState;
+  crashSettingsState?: MockCrashState;
   usageSettingsState?: MockUsageState;
-  // Defaults to ready and off: one extra switch after the other two sections.
+  // Defaults to ready and off: extra switches after the primary sections.
   mcpSettingsState?: MockMcpState;
   toasts: Array<{ message: string; variant?: string }>;
   locale: string;
@@ -114,6 +117,18 @@ registerHooks({
                 status: "ready",
                 revision: "usage-rev-default",
                 values: { enabled: true },
+                saving: false,
+                saveError: null,
+                save: async () => true,
+                reset: async () => true,
+                reload: async () => {},
+              };
+            }
+            if (definition?.id === "crash-recovery") {
+              return harness.crashSettingsState ?? {
+                status: "ready",
+                revision: "crash-rev-default",
+                values: { enabled: false, maxRetries: 3 },
                 saving: false,
                 saveError: null,
                 save: async () => true,
@@ -370,6 +385,14 @@ test("settings screen renders loading, error, and invalid states including reset
   g.__paseoClientTestHarness = {
     locale: "en",
     toasts: [],
+    crashSettingsState: {
+      status: "loading",
+      saving: false,
+      saveError: null,
+      save: async () => false,
+      reset: async () => false,
+      reload: async () => {},
+    },
     mcpSettingsState: {
       status: "loading",
       saving: false,
@@ -417,7 +440,7 @@ test("settings screen renders loading, error, and invalid states including reset
     },
   };
   tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
-  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 2);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 3);
   const errActions = findAll(tree, (n) => n.type === "SettingsAction");
   assert.equal(errActions.length, 1);
   assert.equal(errActions[0]!.props.hint, "daemon disconnected");
@@ -512,11 +535,12 @@ test("settings screen ready state hides inputs when off, validates drafts, saves
 
   let tree = renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
   const switches = findAll(tree, (n) => n.type === "SettingsSwitch");
-  // usage-quota, stall-recovery, then the lazy-proxy switch (off by default).
-  assert.equal(switches.length, 3);
+  // usage-quota, stall-recovery, crash-recovery, then the lazy-proxy switch (off by default).
+  assert.equal(switches.length, 4);
   assert.equal(switches[0]!.props.value, true);
   assert.equal(switches[1]!.props.value, false);
   assert.equal(switches[2]!.props.value, false);
+  assert.equal(switches[3]!.props.value, false);
   assert.equal(findAll(tree, (n) => n.type === "SettingsInput").length, 0);
 
   // Toggle stall recovery enabled on -> immediate save with current revision.
@@ -535,7 +559,7 @@ test("settings screen ready state hides inputs when off, validates drafts, saves
   };
   tree = renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
   const cards = findAll(tree, (n) => n.type === "SettingsCard");
-  assert.equal(cards.length, 3);
+  assert.equal(cards.length, 4);
   assert.deepEqual(
     cards[0]!.children.map((c) => (typeof c === "string" ? c : c.type)),
     ["SettingsSwitch"],
@@ -640,7 +664,7 @@ test("usage quota section toggles independently and handles error, saveError, fa
   };
   let tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
   assert.equal(findAll(tree, (n) => n.type === "Loading").length, 1);
-  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 2);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 3);
 
   g.__paseoClientTestHarness = {
     locale: "en",
@@ -666,7 +690,7 @@ test("usage quota section toggles independently and handles error, saveError, fa
   };
   tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
   assert.equal(findAll(tree, (n) => n.type === "Loading").length, 1);
-  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 2);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 3);
 
   // 2) Usage error branch shows reload action while stall-recovery remains usable.
   g.__paseoClientTestHarness = {
@@ -695,7 +719,7 @@ test("usage quota section toggles independently and handles error, saveError, fa
     },
   };
   tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
-  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 2);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 3);
   const usageErrAction = findAll(tree, (n) => n.type === "SettingsAction")[0]!;
   assert.equal(usageErrAction.props.hint, "usage store unreachable");
   (usageErrAction.props.onPress as () => void)();
@@ -790,7 +814,7 @@ test("usage quota section toggles independently and handles error, saveError, fa
     },
   };
   tree = renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
-  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 2);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 3);
   const actions = findAll(tree, (n) => n.type === "SettingsAction");
   assert.equal(actions.length, 2);
   await (actions[0]!.props.onPress as () => Promise<void>)();
@@ -822,7 +846,7 @@ test("lazy proxy section toggles, validates the direct tool list, saves it and r
     save: async () => true, reset: async () => true, reload: async () => {},
   };
   const render = () => renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
-  const lazySwitch = (tree: VNode[]) => findAll(tree, (n) => n.type === "SettingsSwitch")[2]!;
+  const lazySwitch = (tree: VNode[]) => findAll(tree, (n) => n.type === "SettingsSwitch")[3]!;
   const input = (tree: VNode[]) => findAll(tree, (n) => n.type === "SettingsInput")[0]!;
   const buttons = (tree: VNode[]) => findAll(tree, (n) => n.type === "Pressable");
 
@@ -943,4 +967,105 @@ test("lazy proxy section toggles, validates the direct tool list, saves it and r
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(resets, 1);
   assert.equal(g.__paseoClientTestHarness.toasts.length, 1);
+});
+
+test("CrashRecoverySection toggles, validates, saves, resets, and renders zh-CN states", async () => {
+  const { PluginSettingsScreen } = (await import(SETTINGS_SCREEN_PATH)) as {
+    PluginSettingsScreen: SettingsScreenComponent;
+  };
+  const saved: Array<{ values: { enabled: boolean; maxRetries: number }; revision: string }> = [];
+  const recoveryOff: MockRecoveryState = {
+    status: "ready",
+    revision: "rec-off",
+    values: { enabled: false, stallTimeoutSeconds: 300, maxContinuations: 3 },
+    saving: false,
+    saveError: null,
+    save: async () => true,
+    reset: async () => true,
+    reload: async () => {},
+  };
+  const crash = (
+    values: { enabled: boolean; maxRetries: number },
+    revision: string,
+  ): MockCrashState => ({
+    status: "ready",
+    revision,
+    values,
+    saving: false,
+    saveError: null,
+    save: async (next, rev) => {
+      saved.push({ values: next, revision: rev });
+      return true;
+    },
+    reset: async () => true,
+    reload: async () => {},
+  });
+
+  g.__paseoClientTestHarness = {
+    locale: "en",
+    toasts: [],
+    settingsState: recoveryOff,
+    crashSettingsState: crash({ enabled: false, maxRetries: 3 }, "c-1"),
+  };
+  const renderer = createRenderer();
+  const render = () => renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
+  let tree = render();
+  const crashSwitch = findAll(tree, (n) => n.type === "SettingsSwitch")[2]!;
+  assert.equal(crashSwitch.props.value, false);
+  await (crashSwitch.props.onValueChange as (v: boolean) => Promise<void>)(true);
+  assert.deepEqual(saved[0], { values: { enabled: true, maxRetries: 3 }, revision: "c-1" });
+
+  g.__paseoClientTestHarness.crashSettingsState = crash({ enabled: true, maxRetries: 3 }, "c-2");
+  tree = render();
+  const input = findAll(tree, (n) => n.type === "SettingsInput")[0]!;
+  assert.equal(input.props.initialValue, "3");
+
+  // Out-of-range value disables save and displays range error.
+  (input.props.onChangeText as (s: string) => void)("0");
+  tree = render();
+  assert.match(String(findAll(tree, (n) => n.type === "SettingsInput")[0]!.props.error), /1 and 10/);
+  assert.equal(findAll(tree, (n) => n.type === "Pressable")[0]!.props.disabled, true);
+
+  // Valid update saves with draft revision.
+  (findAll(tree, (n) => n.type === "SettingsInput")[0]!.props.onChangeText as (s: string) => void)("5");
+  tree = render();
+  const saveBtn = findAll(tree, (n) => n.type === "Pressable")[0]!;
+  assert.equal(saveBtn.props.disabled, false);
+  await (saveBtn.props.onPress as () => Promise<void>)();
+  assert.deepEqual(saved[1], { values: { enabled: true, maxRetries: 5 }, revision: "c-2" });
+
+  // Reset restores default 3 attempts.
+  g.__paseoClientTestHarness.crashSettingsState = crash({ enabled: true, maxRetries: 5 }, "c-3");
+  tree = render();
+  const resetBtn = findAll(tree, (n) => n.type === "Pressable")[1]!;
+  assert.equal(resetBtn.props.disabled, false);
+  await (resetBtn.props.onPress as () => Promise<void>)();
+  assert.deepEqual(saved[2], { values: { enabled: true, maxRetries: 3 }, revision: "c-3" });
+
+  // Chinese locale + invalid/error states.
+  let reloaded = 0;
+  g.__paseoClientTestHarness = {
+    locale: "zh-CN",
+    toasts: [],
+    settingsState: recoveryOff,
+    crashSettingsState: {
+      status: "error",
+      error: "host offline",
+      saving: false,
+      saveError: null,
+      save: async () => false,
+      reset: async () => false,
+      reload: async () => {
+        reloaded++;
+      },
+    },
+  };
+  tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
+  assert.ok(
+    findAll(tree, (n) => n.type === "SettingsSection").some(
+      (n) => n.props.title === "ACP 进程意外退出自动恢复",
+    ),
+  );
+  (findAll(tree, (n) => n.type === "SettingsAction")[0]!.props.onPress as () => void)();
+  assert.equal(reloaded, 1);
 });

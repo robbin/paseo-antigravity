@@ -18,6 +18,9 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  CRASH_MAX_RETRIES_MAX,
+  CRASH_MAX_RETRIES_MIN,
+  CRASH_RECOVERY_DEFAULTS,
   DIRECT_TOOLS_MAX,
   MAX_CONTINUATIONS_MAX,
   MAX_CONTINUATIONS_MIN,
@@ -25,13 +28,17 @@ import {
   STALL_RECOVERY_DEFAULTS,
   STALL_TIMEOUT_SECONDS_MAX,
   STALL_TIMEOUT_SECONDS_MIN,
+  type CrashRecoverySettings,
   type McpLazyProxySettings,
   type ParseIntResult,
   type StallRecoverySettings,
+  type crashRecoverySettingsSchema,
   type mcpLazyProxySettingsSchema,
   type stallRecoverySettingsSchema,
   type usageQuotaSettingsSchema,
+  crashRecoverySettings,
   mcpLazyProxySettings,
+  parseCrashMaxRetries,
   parseDirectTools,
   parseMaxContinuations,
   parseStallTimeoutSeconds,
@@ -614,6 +621,312 @@ function StallRecoverySection({ settings, ...props }: StallRecoverySectionProps)
   );
 }
 
+interface CrashReadyViewProps extends PluginSurfaceProps {
+  values: CrashRecoverySettings;
+  revision: string;
+  saving: boolean;
+  saveError: string | null;
+  save(values: CrashRecoverySettings, revision: string): Promise<boolean>;
+  reload(): Promise<void>;
+}
+
+function CrashRecoveryReadyView({
+  theme,
+  layout,
+  values,
+  revision,
+  saving,
+  saveError,
+  save,
+  reload,
+}: CrashReadyViewProps) {
+  const { t, locale } = useTranslation(messages);
+  const toast = useToast();
+
+  const retriesRef = useRef<SettingsInputHandle>(null);
+  const [retriesDraft, setRetriesDraft] = useState(() => String(values.maxRetries));
+  const [draftRevision, setDraftRevision] = useState(revision);
+  const [reloadSyncTick, setReloadSyncTick] = useState(0);
+
+  const forceSyncRef = useRef(false);
+  const prevSavedRef = useRef({
+    enabled: values.enabled,
+    maxRetries: values.maxRetries,
+  });
+
+  useEffect(() => {
+    const prev = prevSavedRef.current;
+    const prevRetriesStr = String(prev.maxRetries);
+    const nextRetriesStr = String(values.maxRetries);
+    const wasClean = retriesDraft.trim() === prevRetriesStr;
+    const justEnabled = !prev.enabled && values.enabled;
+    const forceSync = forceSyncRef.current;
+
+    if (forceSync || wasClean || justEnabled) {
+      forceSyncRef.current = false;
+      setRetriesDraft(nextRetriesStr);
+      setDraftRevision(revision);
+      retriesRef.current?.replaceText(nextRetriesStr);
+    }
+
+    prevSavedRef.current = {
+      enabled: values.enabled,
+      maxRetries: values.maxRetries,
+    };
+  }, [values.enabled, values.maxRetries, revision, reloadSyncTick]);
+
+  const retriesParsed = parseCrashMaxRetries(retriesDraft);
+  const formatError = (parsed: ParseIntResult, min: number, max: number): string | undefined => {
+    if (parsed.ok) return undefined;
+    if (parsed.reason === "required") return t("errRequired");
+    if (parsed.reason === "integer") return t("errInteger");
+    return t("errRange", { min, max });
+  };
+  const retriesError = formatError(retriesParsed, CRASH_MAX_RETRIES_MIN, CRASH_MAX_RETRIES_MAX);
+
+  const isDirty = retriesDraft.trim() !== String(values.maxRetries);
+  const isDefaultParams = values.maxRetries === CRASH_RECOVERY_DEFAULTS.maxRetries;
+  const canSaveParams = !saving && isDirty && retriesParsed.ok;
+
+  const button = (primary: boolean, disabled: boolean) => ({
+    backgroundColor: primary
+      ? disabled
+        ? theme.colors.surface2
+        : theme.colors.accent
+      : theme.colors.surface1,
+    borderWidth: primary ? 0 : 1,
+    borderColor: theme.colors.border,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 8,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    opacity: disabled ? 0.5 : 1,
+  });
+
+  const handleToggleEnabled = async (nextEnabled: boolean) => {
+    const ok = await save({ enabled: nextEnabled, maxRetries: values.maxRetries }, revision);
+    if (ok) {
+      toast.show(nextEnabled ? t("crashEnabledToast") : t("crashDisabledToast"), {
+        variant: "success",
+      });
+    }
+  };
+
+  const handleSaveParams = async () => {
+    if (!retriesParsed.ok) return;
+    forceSyncRef.current = true;
+    const ok = await save(
+      { enabled: values.enabled, maxRetries: retriesParsed.value },
+      draftRevision,
+    );
+    if (ok) {
+      toast.show(t("crashSavedToast"), { variant: "success" });
+    } else {
+      forceSyncRef.current = false;
+    }
+  };
+
+  const handleResetParams = async () => {
+    forceSyncRef.current = true;
+    const ok = await save(
+      { enabled: values.enabled, maxRetries: CRASH_RECOVERY_DEFAULTS.maxRetries },
+      revision,
+    );
+    if (ok) {
+      toast.show(t("crashResetToast"), { variant: "info" });
+    } else {
+      forceSyncRef.current = false;
+    }
+  };
+
+  const handleReload = async () => {
+    forceSyncRef.current = true;
+    await reload();
+    setReloadSyncTick((tick) => tick + 1);
+  };
+
+  return (
+    <View style={{ gap: layout.compact ? 12 : 16 }}>
+      <SettingsSection title={t("crashSectionTitle")}>
+        <SettingsCard>
+          <SettingsSwitch
+            label={t("crashEnableLabel")}
+            hint={t("crashEnableHint")}
+            value={values.enabled}
+            disabled={saving}
+            onValueChange={(next) => void handleToggleEnabled(next)}
+          />
+          {values.enabled ? (
+            <SettingsInput
+              ref={retriesRef}
+              label={t("crashRetriesLabel")}
+              hint={t("crashRetriesHint", {
+                min: CRASH_MAX_RETRIES_MIN,
+                max: CRASH_MAX_RETRIES_MAX,
+                defaultValue: CRASH_RECOVERY_DEFAULTS.maxRetries,
+              })}
+              initialValue={String(values.maxRetries)}
+              placeholder={String(CRASH_RECOVERY_DEFAULTS.maxRetries)}
+              error={retriesError}
+              disabled={saving}
+              onChangeText={setRetriesDraft}
+            />
+          ) : null}
+          {values.enabled ? (
+            <SettingsRow label={t("crashActionsLabel")} hint={t("crashActionsHint")}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: !canSaveParams }}
+                  disabled={!canSaveParams}
+                  onPress={() => void handleSaveParams()}
+                  style={button(true, !canSaveParams)}
+                >
+                  <Text
+                    accessibilityLanguage={locale}
+                    style={{
+                      color: canSaveParams
+                        ? theme.colors.accentForeground
+                        : theme.colors.foregroundMuted,
+                      fontSize: 13,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {saving ? t("savingButton") : t("saveButton")}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: saving || isDefaultParams }}
+                  disabled={saving || isDefaultParams}
+                  onPress={() => void handleResetParams()}
+                  style={button(false, saving || isDefaultParams)}
+                >
+                  <Text
+                    accessibilityLanguage={locale}
+                    style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500" }}
+                  >
+                    {t("crashResetParamsButton")}
+                  </Text>
+                </Pressable>
+              </View>
+            </SettingsRow>
+          ) : null}
+        </SettingsCard>
+      </SettingsSection>
+
+      {saveError ? (
+        <SaveErrorBanner
+          theme={theme}
+          layout={layout}
+          locale={locale}
+          title={t("saveErrorTitle")}
+          error={saveError}
+          reloadLabel={t("reloadButton")}
+          disabled={saving}
+          onReload={() => void handleReload()}
+        />
+      ) : null}
+
+      <Text
+        accessibilityLanguage={locale}
+        style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}
+      >
+        {t("crashFooterNote")}
+      </Text>
+    </View>
+  );
+}
+
+interface CrashRecoverySectionProps extends PluginSurfaceProps {
+  settings: SettingsState<typeof crashRecoverySettingsSchema>;
+}
+
+function CrashRecoverySection({ settings, ...props }: CrashRecoverySectionProps) {
+  const { t, locale } = useTranslation(messages);
+  const toast = useToast();
+
+  if (settings.status === "loading") {
+    return (
+      <SettingsSection title={t("crashSectionTitle")}>
+        <Loading />
+      </SettingsSection>
+    );
+  }
+
+  if (settings.status === "error") {
+    return (
+      <SettingsSection title={t("crashSectionTitle")}>
+        <SettingsCard>
+          <SettingsAction
+            label={t("loadErrorTitle")}
+            hint={settings.error}
+            actionLabel={t("reloadButton")}
+            disabled={settings.saving}
+            onPress={() => void settings.reload()}
+          />
+        </SettingsCard>
+      </SettingsSection>
+    );
+  }
+
+  if (settings.status === "invalid") {
+    const handleResetDefaults = async () => {
+      const ok = await settings.reset();
+      if (ok) {
+        toast.show(t("resetDefaultsToast"), { variant: "success" });
+      }
+    };
+    return (
+      <View style={{ gap: props.layout.compact ? 12 : 16 }}>
+        <SettingsSection title={t("crashSectionTitle")}>
+          <SettingsCard>
+            <SettingsAction
+              label={t("invalidTitle")}
+              hint={`${t("invalidHint")} (${settings.error})`}
+              actionLabel={t("resetDefaultsButton")}
+              disabled={settings.saving}
+              onPress={() => void handleResetDefaults()}
+            />
+            <SettingsAction
+              label={t("reloadSavedLabel")}
+              hint={t("reloadSavedHint")}
+              actionLabel={t("reloadButton")}
+              disabled={settings.saving}
+              onPress={() => void settings.reload()}
+            />
+          </SettingsCard>
+        </SettingsSection>
+        {settings.saveError ? (
+          <SaveErrorBanner
+            theme={props.theme}
+            layout={props.layout}
+            locale={locale}
+            title={t("resetErrorTitle")}
+            error={settings.saveError}
+            reloadLabel={t("reloadButton")}
+            disabled={settings.saving}
+            onReload={() => void settings.reload()}
+          />
+        ) : null}
+      </View>
+    );
+  }
+
+  return (
+    <CrashRecoveryReadyView
+      {...props}
+      values={settings.values}
+      revision={settings.revision}
+      saving={settings.saving}
+      saveError={settings.saveError}
+      save={settings.save}
+      reload={settings.reload}
+    />
+  );
+}
+
 interface McpProxyReadyViewProps extends PluginSurfaceProps {
   values: McpLazyProxySettings;
   revision: string;
@@ -910,11 +1223,13 @@ function McpProxySection({ settings, ...props }: McpProxySectionProps) {
 export function PluginSettingsScreen(props: PluginSurfaceProps) {
   const usageSettings = useSettings(usageQuotaSettings);
   const recoverySettings = useSettings(stallRecoverySettings);
+  const crashSettings = useSettings(crashRecoverySettings);
   const mcpProxySettings = useSettings(mcpLazyProxySettings);
 
   if (
     usageSettings.status === "loading" &&
     recoverySettings.status === "loading" &&
+    crashSettings.status === "loading" &&
     mcpProxySettings.status === "loading"
   ) {
     return <Loading />;
@@ -924,6 +1239,7 @@ export function PluginSettingsScreen(props: PluginSurfaceProps) {
     <View style={{ gap: props.layout.compact ? 16 : 24 }}>
       <UsageQuotaSection {...props} settings={usageSettings} />
       <StallRecoverySection {...props} settings={recoverySettings} />
+      <CrashRecoverySection {...props} settings={crashSettings} />
       <McpProxySection {...props} settings={mcpProxySettings} />
     </View>
   );

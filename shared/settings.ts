@@ -54,6 +54,33 @@ export const stallRecoverySettings = defineSettings({
   schema: stallRecoverySettingsSchema,
 });
 
+export const CRASH_RECOVERY_DEFAULTS = {
+  enabled: false,
+  maxRetries: 3,
+} as const;
+
+export const CRASH_MAX_RETRIES_MIN = 1;
+export const CRASH_MAX_RETRIES_MAX = 10;
+
+export const crashRecoverySettingsSchema = z.object({
+  enabled: z.boolean().default(CRASH_RECOVERY_DEFAULTS.enabled),
+  maxRetries: z
+    .number()
+    .int()
+    .min(CRASH_MAX_RETRIES_MIN)
+    .max(CRASH_MAX_RETRIES_MAX)
+    .default(CRASH_RECOVERY_DEFAULTS.maxRetries),
+});
+
+export type CrashRecoverySettings = z.output<typeof crashRecoverySettingsSchema>;
+
+export const crashRecoverySettings = defineSettings({
+  id: "crash-recovery",
+  scope: "host",
+  version: 1,
+  schema: crashRecoverySettingsSchema,
+});
+
 // Paseo's own orchestration tools only. A tool contributed by another plugin is never
 // assumed here; users add those themselves. Names missing from a session are skipped.
 export const MCP_LAZY_PROXY_DEFAULTS = {
@@ -127,4 +154,8 @@ export function parseStallTimeoutSeconds(raw: string): ParseIntResult {
 
 export function parseMaxContinuations(raw: string): ParseIntResult {
   return parseStrictInt(raw, MAX_CONTINUATIONS_MIN, MAX_CONTINUATIONS_MAX);
+}
+
+export function parseCrashMaxRetries(raw: string): ParseIntResult {
+  return parseStrictInt(raw, CRASH_MAX_RETRIES_MIN, CRASH_MAX_RETRIES_MAX);
 }

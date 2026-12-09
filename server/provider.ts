@@ -11,6 +11,7 @@ import type {
 import {
   createTransport,
   type Context,
+  type FailureInfo,
   type OwnedTransport,
 } from "./transport";
 import { vendor, options } from "./vendor";
@@ -20,9 +21,17 @@ import { checkCliVersion, cliVersion } from "./cli-version";
 import { prepareWindowsHelper, WindowsHelperError } from "./windows-job";
 import { createCatalogCacheKey, getCatalogCacheKey } from "./catalog-cache-key";
 import { Recovery, type RecoveryConfig, type RecoveryOptions } from "./recovery";
-import { STALL_RECOVERY_DEFAULTS } from "../shared/settings";
 import {
+  CrashRecovery,
+  type CrashRecoveryConfig,
+  type CrashRecoveryOptions,
+} from "./crash-recovery";
+import { CRASH_RECOVERY_DEFAULTS, STALL_RECOVERY_DEFAULTS } from "../shared/settings";
+import {
+  createCrashRecoverySettingsStore,
   createRecoverySettingsStore,
+  type CrashRecoverySettingsHandle,
+  type CrashRecoverySettingsStore,
   type McpProxySettingsStore,
   type RecoverySettingsStore,
   type StallRecoverySettingsHandle,
@@ -60,8 +69,11 @@ export function provider(
     requiresConfiguration?: boolean;
     limits?: Limits;
     recovery?: RecoveryOptions;
+    crashRecovery?: CrashRecoveryOptions;
     settings?: StallRecoverySettingsHandle;
     settingsStore?: RecoverySettingsStore;
+    crashRecoverySettings?: CrashRecoverySettingsHandle;
+    crashRecoveryStore?: CrashRecoverySettingsStore;
     // Opt-in Paseo MCP lazy proxy. Absent or disabled leaves session.open untouched.
     mcpProxyStore?: McpProxySettingsStore;
     // Explicit dependency injection for a proxy that cannot start, never a daemon setting.
@@ -222,6 +234,7 @@ export function provider(
       const listeners = new Set<(e: ProviderEvent) => void>();
       const transports = new Map<string, OwnedTransport>();
       const failures = new Map<string, string>();
+      const failureInfos = new Map<string, FailureInfo>();
       // All host request IDs share the SDK acknowledgement namespace, not only
       // Stop IDs. Reserve before dispatch to reject collisions in either order.
       const requests = new Map<string, RequestState>();
@@ -250,6 +263,12 @@ export function provider(
         (testOptions.settings ? createRecoverySettingsStore(testOptions.settings) : undefined);
       const ownsStore = !testOptions.settingsStore && store !== undefined;
       if (store) await store.ready();
+      const crashStore = testOptions.crashRecoveryStore ??
+        (testOptions.crashRecoverySettings
+          ? createCrashRecoverySettingsStore(testOptions.crashRecoverySettings)
+          : undefined);
+      const ownsCrashStore = !testOptions.crashRecoveryStore && crashStore !== undefined;
+      if (crashStore) await crashStore.ready();
       const stallMsFromSeconds = testOptions.stallMsFromSeconds ?? ((seconds: number) => seconds * 1000);
       const getRecoveryConfig = (): RecoveryConfig => {
         if (testOptions.recovery?.getConfig) return testOptions.recovery.getConfig();
@@ -267,6 +286,20 @@ export function provider(
           maxContinuations: testOptions.recovery?.maxContinuations ?? STALL_RECOVERY_DEFAULTS.maxContinuations,
         };
       };
+      const getCrashRecoveryConfig = (): CrashRecoveryConfig => {
+        if (testOptions.crashRecovery?.getConfig) return testOptions.crashRecovery.getConfig();
+        if (crashStore) {
+          const s = crashStore.get();
+          return {
+            enabled: s.enabled,
+            maxRetries: s.maxRetries,
+          };
+        }
+        return {
+          enabled: testOptions.crashRecovery?.enabled ?? CRASH_RECOVERY_DEFAULTS.enabled,
+          maxRetries: testOptions.crashRecovery?.maxRetries ?? CRASH_RECOVERY_DEFAULTS.maxRetries,
+        };
+      };
       const recovery = new Recovery({
         transport: sessionId => transports.get(sessionId),
         // Do not enqueue an automatic prompt behind configure/open/close work in
@@ -279,14 +312,28 @@ export function provider(
         ...testOptions.recovery,
         getConfig: getRecoveryConfig,
       });
+      const crashRecovery = new CrashRecovery({
+        transport: sessionId => transports.get(sessionId),
+        send: input => connection.send(input, true),
+        emit,
+        onTakeover: sessionId => recovery.invalidate(sessionId),
+      }, {
+        ...testOptions.crashRecovery,
+        getConfig: getCrashRecoveryConfig,
+      });
       const offSettings = store?.onChange(() => {
         const now = Date.now();
         for (const t of transports.values()) t.watch.syncRecovery(now);
         recovery.onConfigChange();
       });
+      const offCrashSettings = crashStore?.onChange(() => {
+        crashRecovery.onConfigChange();
+      });
       const cleanupSettings = () => {
         offSettings?.();
+        offCrashSettings?.();
         if (ownsStore) store?.dispose();
+        if (ownsCrashStore) crashStore?.dispose();
       };
       const mcpProxyNotice = (sessionId: string, title: string) => emit({ type: "session.notice",
         sessionId, notice: { id: "antigravity-mcp-proxy", severity: "warning", title } });
@@ -338,7 +385,10 @@ export function provider(
         transformers: [vendor],
         connector: async () => {
           const context = scope.getStore() ?? { cwd: homedir(), env: {} };
-          if (context.sessionId) failures.delete(context.sessionId);
+          if (context.sessionId) {
+            failures.delete(context.sessionId);
+            failureInfos.delete(context.sessionId);
+          }
           if (prepareHelper) {
             try {
               await prepareHelper();
@@ -369,10 +419,12 @@ export function provider(
               }
             },
             testOptions.limits,
-            (message) => {
+            (message, info) => {
               if (context.request) context.request.failure ??= message;
-              if (context.sessionId && !failures.has(context.sessionId))
+              if (context.sessionId && !failures.has(context.sessionId)) {
                 failures.set(context.sessionId, message);
+                if (info) failureInfos.set(context.sessionId, info);
+              }
             },
             turnId => {
               if (context.sessionId && transports.get(context.sessionId) === transport)
@@ -413,6 +465,7 @@ export function provider(
       const off = core.onEvent((e) => {
         const wireStopReason = "sessionId" in e
           ? transports.get(e.sessionId)?.watch.turn?.stopReason : undefined;
+        const failureInfo = "sessionId" in e ? failureInfos.get(e.sessionId) : undefined;
         const requestFailure = e.type === "request.failed"
           ? requests.get(e.requestId)?.failure : undefined;
         if ((e.type === "request.completed" || e.type === "request.failed" ||
@@ -454,6 +507,7 @@ export function provider(
         if (e.type === "session.closed") {
           transports.delete(e.sessionId);
           failures.delete(e.sessionId);
+          failureInfos.delete(e.sessionId);
         }
         if (e.type === "session.turn") {
           const watch = transports.get(e.sessionId)?.watch;
@@ -494,7 +548,10 @@ export function provider(
         ) {
           transports.get(e.sessionId)?.watch.finishTool(e.item.callId);
         }
-        if (!recovery.event(e, wireStopReason)) emit(e);
+        const crashDecision = crashRecovery.event(e, failureInfo);
+        if (crashDecision.kind === "suppress") return;
+        const outgoing = crashDecision.kind === "replace" ? crashDecision.event : e;
+        if (!recovery.event(outgoing, wireStopReason)) emit(outgoing);
       });
       const connection = {
         version: core.version,
@@ -511,11 +568,10 @@ export function provider(
             ? input.requestId : undefined;
           const target = mcpProxyTarget(input);
           if (input.type === "session.open") {
-            // The SDK registers a session only when its open has finished, and until then it
-            // admits a second open of the same ID. A proxied session must have one runtime,
-            // so its ID is taken from the moment its open is received.
-            const opens = [...requests.values()].filter(r => r.open && r.sessionId === input.sessionId);
-            if (opens.some(r => r.open === "proxied") || (target && opens.length))
+            // The SDK reserves the session ID only when its open has finished.
+            // Keep a single owner while opening or replacing its runtime.
+            const pendingOpen = [...requests.values()].some(r => r.open && r.sessionId === input.sessionId);
+            if (pendingOpen || (!automatic && crashRecovery.isRecovering(input.sessionId)))
               return Promise.reject(new Error(`Session already exists: ${input.sessionId}`));
           }
           const gatedSession = "sessionId" in input ? input.sessionId : undefined;
@@ -533,7 +589,19 @@ export function provider(
           }
           if (requestId !== undefined && requests.has(requestId))
             return Promise.reject(new Error("Request ID is already in use."));
-          if (!automatic) recovery.userInput(input);
+          if (!automatic) {
+            const crashDecision = crashRecovery.beforeHostInput(input);
+            if (crashDecision.kind === "handled") return Promise.resolve();
+            if (crashDecision.kind === "wait") {
+              const held: RequestState = { sessionId: gatedSession };
+              if (requestId !== undefined) requests.set(requestId, held);
+              return crashDecision.gate.then(() => {
+                if (requestId !== undefined && requests.get(requestId) === held) requests.delete(requestId);
+                return connection.send(input, automatic);
+              });
+            }
+            recovery.userInput(input);
+          }
           const reservation: RequestState = {
             sessionId: "sessionId" in input ? input.sessionId : undefined,
             ...(input.type === "session.open" ? { open: target ? "proxied" as const : "plain" as const } : {}),
@@ -553,7 +621,8 @@ export function provider(
               stops.set(stopId, stopEntry);
             }
           }
-          const rollbackStop = () => {
+          const rollbackAdmission = () => {
+            if (!automatic && input.type === "session.open") crashRecovery.hostOpenFailed(input.requestId);
             if (requestId !== undefined && requests.get(requestId) === reservation)
               requests.delete(requestId);
             if (stopId !== undefined && stops.get(stopId) === stopEntry) settleStop(stopId, "rejected");
@@ -620,18 +689,18 @@ export function provider(
               }).catch(error => {
                 admit();
                 if (reservation.proxy && !reservation.proxyOwned) void releaseProxy(reservation.proxy);
-                rollbackStop();
+                rollbackAdmission();
                 throw error;
               });
             }
             return scope.run({ ...context, request: reservation }, () => core.send(input)).catch(error => {
               if (replacement) forgetReplacement(replacement.sessionId, replacement.id);
-              rollbackStop();
+              rollbackAdmission();
               throw error;
             });
           } catch (error) {
             if (replacement) forgetReplacement(replacement.sessionId, replacement.id);
-            rollbackStop();
+            rollbackAdmission();
             return Promise.reject(error);
           }
         },
@@ -640,6 +709,7 @@ export function provider(
             closed = true;
             cleanupSettings();
             recovery.close();
+            crashRecovery.close();
             off();
             listeners.clear();
             // A proxy still reading the upstream list is stopped now, not left to finish
@@ -671,6 +741,7 @@ export function provider(
               proxies.clear();
               transports.clear();
               failures.clear();
+              failureInfos.clear();
               replacements.clear();
               stops.clear();
               requests.clear();

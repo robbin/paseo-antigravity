@@ -190,10 +190,12 @@ export class Watch {
   clearStallReported(turnId: string) {
     if (this.turn?.turnId === turnId) this.stallReported = false;
   }
+  hasPendingApprovals(): boolean {
+    return this.permissions.size > 0;
+  }
   requestStop(now = Date.now(), source: StopSource = "user"): number | undefined {
     const c = this.counts();
-    const approvals = [...this.sessions.values()].some(s => s.approvals.size);
-    if (!this.turn && !c.openPrompts && !c.openTools && !approvals && !this.activity.hasPendingWrite) return;
+    if (!this.turn && !c.openPrompts && !c.openTools && !this.hasPendingApprovals() && !this.activity.hasPendingWrite) return;
     const token = this.activity.requestStop(now);
     // SDKs can coalesce concurrent interrupts into one cancel write. Join that
     // delivery only while a Stop for this exact turn is still outstanding.

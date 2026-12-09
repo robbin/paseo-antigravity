@@ -10,6 +10,7 @@ import type { UsageSourceRegistration } from "@getpaseo/plugin/server/usage";
 import type { SettingsDefinition } from "@getpaseo/plugin";
 import contribute from "../index.server.ts";
 import {
+  CRASH_RECOVERY_DEFAULTS,
   MCP_LAZY_PROXY_DEFAULTS,
   STALL_RECOVERY_DEFAULTS,
   USAGE_QUOTA_DEFAULTS,
@@ -32,9 +33,11 @@ test("contribute registers shared host settings, usage, and default plus opt-in 
         const defaults =
           definition.id === "usage-quota"
             ? { ...USAGE_QUOTA_DEFAULTS }
-            : definition.id === "mcp-lazy-proxy"
-              ? { ...MCP_LAZY_PROXY_DEFAULTS }
-              : { ...STALL_RECOVERY_DEFAULTS };
+            : definition.id === "crash-recovery"
+              ? { ...CRASH_RECOVERY_DEFAULTS }
+              : definition.id === "mcp-lazy-proxy"
+                ? { ...MCP_LAZY_PROXY_DEFAULTS }
+                : { ...STALL_RECOVERY_DEFAULTS };
         return {
           read: async () => ({
             status: "ready" as const,
@@ -76,6 +79,7 @@ test("contribute registers shared host settings, usage, and default plus opt-in 
     registeredSettings.map((s) => ({ id: s.id, scope: s.scope, version: s.version })),
     [
       { id: "stall-recovery", scope: "host", version: 1 },
+      { id: "crash-recovery", scope: "host", version: 1 },
       { id: "usage-quota", scope: "host", version: 1 },
       { id: "mcp-lazy-proxy", scope: "host", version: 1 },
     ],
@@ -140,7 +144,7 @@ test("contribute registers shared host settings, usage, and default plus opt-in 
   assert.equal(typeof cleanup, "function");
   assert.equal(unsubscribed, 0);
   await cleanup();
-  assert.equal(unsubscribed, 3);
+  assert.equal(unsubscribed, 4);
   // Disposed usage source never discovers or fetches.
   assert.deepEqual(await usageSource.discover({ kind: "global", launch }), []);
 });
