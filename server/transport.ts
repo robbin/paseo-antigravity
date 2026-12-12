@@ -10,6 +10,7 @@ import { LoadBoundary } from "./load-boundary";
 import { JOB_SETUP_FAILED, JOB_START_FAILED, windowsJobLaunch } from "./windows-job";
 import { MetaToolCalls } from "./meta-tool-calls";
 import { ambiguousServer } from "./mcp-tools";
+import { preapproval, preapprovalReply, type ToolGrants } from "./tool-policy";
 
 export interface Context {
   cwd: string;
@@ -23,6 +24,8 @@ export interface Context {
    * was found to have tools of those names. Unset when neither is known.
    */
   metaTools?: "proxy" | "upstream";
+  /** Exact MCP tools Paseo preapproved for this session; their approvals are answered here. */
+  toolGrants?: ToolGrants;
 }
 export interface OwnedTransport {
   stream: AcpStream;
@@ -31,6 +34,8 @@ export interface OwnedTransport {
   pid: number | undefined;
   watch: Watch;
   readonly usable: boolean;
+  /** Stop was asked for: answer no approval here until the next prompt is written. */
+  holdPreapproval(): void;
 }
 const MAX_FRAME = 16 * 1024 * 1024;
 function parse(line: string): AcpStreamMessage {
@@ -105,6 +110,8 @@ export function createTransport(
   const watch = new Watch(limits, stallConfig);
   const toolResults = new ToolResultMapper();
   const metaToolCalls = new MetaToolCalls();
+  /** Set from the moment Stop is asked for, before its cancel is written; cleared by the next prompt. */
+  let stopping = false;
   // With a server such as `paseo_tool` the wire name does not say whose call it is, and
   // where Paseo has its own tool of that name a recorded call may well be that tool's.
   const metaToolsAmbiguous = context.metaTools === "upstream" ||
@@ -198,6 +205,30 @@ export function createTransport(
   const deliver = (wire: AcpStreamMessage) => {
     // Restore proxied Paseo calls first so the watch, the SDK and replay all see the real tool.
     const frame = metaToolCalls.map(wire, restoreMetaTool);
+    // A preapproved tool is allowed once, here, exactly as Claude's allowedTools would run it:
+    // the request never reaches Paseo, and every other approval still does.
+    // After Stop, an approval goes to the SDK, which answers it as cancelled.
+    const granted = closed || stopping
+      ? undefined
+      : preapproval(frame, context.toolGrants, context.mcpServerNames ?? [], context.metaTools, wire);
+    if (granted) {
+      console.log("[antigravity:tool-policy]", JSON.stringify({
+        sessionId: context.sessionId, server: granted.server, tool: granted.tool }));
+      // The Watch sees the approval and its answer, as it would for one Paseo answered.
+      const now = Date.now();
+      watch.observe("in", frame, now);
+      const reply = preapprovalReply(granted);
+      watch.observe("out", reply, now);
+      const seq = watch.activity.writeStart(undefined, now);
+      stdin.write(JSON.stringify(reply) + "\n", (error) => {
+        watch.activity.writeEnd(seq, !error, Date.now());
+        if (error && !closed) {
+          recordFailure("Antigravity stdin pipe closed.");
+          drainThenClose();
+        }
+      });
+      return;
+    }
     watch.observe("in", frame, Date.now());
     controller.enqueue(toolResults.map(frame));
   };
@@ -337,6 +368,8 @@ export function createTransport(
       write(frame) {
         if (closed) throw new Error(failure ?? "Antigravity connection is closed.");
         loadBoundary.outgoing(frame);
+        if ("method" in frame && frame.method === "session/cancel") stopping = true;
+        if ("method" in frame && frame.method === "session/prompt") stopping = false;
         watch.observe("out", frame, Date.now());
         const seq = watch.activity.writeStart("method" in frame ? frame.method : undefined, Date.now());
         const cancelWritten = "method" in frame && frame.method === "session/cancel" &&
@@ -416,5 +449,6 @@ export function createTransport(
     pid: child.pid,
     watch,
     get usable() { return !closed && !failure && !ending && !exitInfo; },
+    holdPreapproval() { stopping = true; },
   };
 }

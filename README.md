@@ -211,6 +211,18 @@ Costs and limits:
 | Stand-in catalog used for the live `agy 1.5.20` runs, 2 direct tools | 54 tools, 35,078 B | 4 tools, 4,564 B |
 | Paseo `0.18.2` top-level catalog, default 8 direct tools | 43 tools, 25,126 B | 10 tools, 9,740 B |
 
+## Exact MCP tool preapproval (`permission.tool_policy`)
+
+Paseo can open an agent with a list of exact MCP tools it may run without asking, for example an agent started from a Linear issue that may read and comment on that issue. Without this capability Paseo refuses to start such an agent on Antigravity ("cannot preapprove exact MCP tools").
+
+- The plugin offers `permission.tool_policy` when Paseo offers it. The SDK's ACP adapter cannot take a policy, so the plugin keeps the grants and answers matching approvals itself, below the SDK.
+- Only an exact `(server, tool)` grant is answered, and always with `allow_once`, never a lasting option. Every other approval reaches Paseo as before. Each answered approval is logged as `[antigravity:tool-policy]` with the session, server and tool names.
+- `agy` 1.5.26 asks for every MCP call as `call_mcp_tool` with `ServerName` and `ToolName` in its input; these match only when `ServerName` is exactly one of the session's configured servers. `npm run test:live:tool-policy -- --confirm-live` checks this against the real CLI with a local stand-in MCP server.
+- Older `agy` names MCP tools `mcp_<server>_<tool>` and may rewrite a server name (`team.ops` as `team_ops`). A name is answered only when exactly one of the session's servers can claim it under any of those forms; otherwise it asks. A session with a server name outside ASCII letters, digits, `_`, `.` and `-` answers nothing itself, because how `agy` rewrites such a name is not known.
+- A proxied `tool_call` (Paseo MCP lazy proxy) is answered only when the request itself names the granted Paseo tool, never from a target remembered from an earlier row.
+- From the moment Stop is asked for until the next prompt, nothing is answered here; the SDK answers as cancelled.
+- The grants add to the chosen permission mode the way Claude's `allowedTools` do. `Full access` still approves everything, as before.
+
 ## Known Boundaries
 
 - Earlier than `agy 1.5.15` is unsupported; provider status and each new connection check the minimum version. `1.5.16` is recommended for its upstream subagent approval/question forwarding fix, but is not required.
