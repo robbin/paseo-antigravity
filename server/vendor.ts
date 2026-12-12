@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AcpTransformer, AcpOptions, AcpToolCallSnapshot } from "@getpaseo/plugin/server/acp";
-import type { ProviderMode, ProviderError } from "@getpaseo/plugin/server/provider";
+import type { ProviderMode, ProviderError, ProviderPersistence } from "@getpaseo/plugin/server/provider";
 import { z } from "zod";
 import { mapToolCall } from "./tool-calls";
 
@@ -72,6 +72,15 @@ export const relayedSubagentToolCallId =
 const trailingExecutorError = /\n⚠ ((?:agent executor error|failed to construct executor): [^\r\n]+)\n$/;
 const standaloneExecutorError = /^(?:⚠\ufe0f?\s*)?((?:agent executor error|failed to construct executor): [^\r\n]+)\n?$/;
 
+// Match the SDK's readNativeSessionId + truthiness branch: agy persists the
+// session/new append and stacks any session/load append. Revisit this check
+// if a transformer ever supplies a native ID for legacy sessions.
+function hasNativeSessionId(persistence: ProviderPersistence | undefined): boolean {
+  const data = persistence?.data;
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return false;
+  return typeof data.sessionId === "string" && data.sessionId.length > 0;
+}
+
 export const vendor: CompatibleTransformer = {
   discover(catalog) {
     return { ...catalog, modes: decorateModes(catalog.modes) };
@@ -94,10 +103,10 @@ export const vendor: CompatibleTransformer = {
     };
   },
   toolCall: mapToolCall,
-  sessionOpen({ systemPrompt, agentMetadata }) {
+  sessionOpen({ persistence, systemPrompt, agentMetadata }) {
     return {
       metadata:
-        systemPrompt && capability.safeParse(agentMetadata).success
+        !hasNativeSessionId(persistence) && systemPrompt && capability.safeParse(agentMetadata).success
           ? { antigravity: { systemPrompt: { append: systemPrompt } } }
           : undefined,
     };

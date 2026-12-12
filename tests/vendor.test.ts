@@ -1,8 +1,58 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import type { ProviderCatalog, ProviderConfigState } from "@getpaseo/plugin/server/provider";
+import type { ProviderCatalog, ProviderConfigState, ProviderPersistence } from "@getpaseo/plugin/server/provider";
 import { vendor, options, modeMetadataFingerprint } from "../server/vendor.ts";
+
+const promptCapability = { antigravity: { systemPrompt: { append: true } } };
+const newSession = { agentMetadata: promptCapability, systemPrompt: "ALPHA" };
+const appended = (append: string) => ({ metadata: { antigravity: { systemPrompt: { append } } } });
+
+for (const systemPrompt of ["ALPHA", "  first\nsecond\n  ", "   "]) {
+  test(`sessionOpen appends the new prompt verbatim: ${JSON.stringify(systemPrompt)}`, () => {
+    assert.deepEqual(vendor.sessionOpen!({ ...newSession, persistence: undefined, systemPrompt }),
+      appended(systemPrompt));
+  });
+}
+
+for (const persistence of [
+  { version: 1, data: { sessionId: "native-1" } },
+  { version: 2, data: { sessionId: "native-1" } },
+  { version: 1, data: { sessionId: "   " } },
+]) {
+  test(`sessionOpen omits the prompt on resume: ${JSON.stringify(persistence)}`, () => {
+    assert.deepEqual(vendor.sessionOpen!({ ...newSession, persistence }), { metadata: undefined });
+  });
+}
+
+const nonResumingData: ProviderPersistence["data"][] = [
+  null, [], "str", 123, {}, { sessionId: "" }, { sessionId: 42 }, { sessionId: null },
+  { conversationId: "legacy-id" },
+];
+for (const data of nonResumingData) {
+  test(`sessionOpen appends without a native session ID: ${JSON.stringify(data)}`, () => {
+    assert.deepEqual(vendor.sessionOpen!({ ...newSession, persistence: { version: 1, data } }),
+      appended(newSession.systemPrompt));
+  });
+}
+
+const unsupportedCapabilities = [
+  null,
+  {},
+  { antigravity: { systemPrompt: { append: false } } },
+  { antigravity: { systemPrompt: { append: "true" } } },
+] as const;
+for (const agentMetadata of unsupportedCapabilities) {
+  test(`sessionOpen requires the append capability: ${JSON.stringify(agentMetadata)}`, () => {
+    assert.deepEqual(vendor.sessionOpen!({ ...newSession, agentMetadata }), { metadata: undefined });
+  });
+}
+
+for (const systemPrompt of [undefined, ""]) {
+  test(`sessionOpen omits a missing or empty prompt: ${JSON.stringify(systemPrompt)}`, () => {
+    assert.deepEqual(vendor.sessionOpen!({ ...newSession, systemPrompt }), { metadata: undefined });
+  });
+}
 
 const metadata = [
   ["default", { permissionTier: "safe", icon: "Shield" }],

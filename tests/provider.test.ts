@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { provider } from "../server/provider.ts";
-import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
+import type { ProviderEvent, ProviderPersistence } from "@getpaseo/plugin/server/provider";
 
 const mock = String.raw`
 const rl=require('node:readline');let permission;
@@ -27,44 +29,49 @@ send({method:'session/update',params:{sessionId:'native',update:{sessionUpdate:'
 if(m.id==='allow'&&!m.method)send({id:permission,result:{stopReason:'cancelled'}});
 });`;
 
+async function connectMock(cli: string, ...args: string[]) {
+  const c = await provider({ checkVersion: async () => "1.5.15" }).connect({
+    versions: [1],
+    capabilities: ["prompt.message", "session.persistence", "permission"],
+    launch: {
+      command: process.execPath,
+      args: ["-e", cli, ...args],
+      env: { PATH: process.env.PATH! },
+    },
+  });
+  const rows: ProviderEvent[] = [],
+    listeners = new Set<() => void>();
+  c.onEvent((e) => {
+    rows.push(e);
+    for (const f of [...listeners]) f();
+  });
+  const wait = (p: (e: ProviderEvent) => boolean, from = 0) =>
+    new Promise<ProviderEvent>((resolve, reject) => {
+      const check = () => {
+        const e = rows.slice(from).find(p);
+        if (e) {
+          clearTimeout(t);
+          listeners.delete(check);
+          resolve(e);
+        }
+      };
+      const t = setTimeout(() => {
+        listeners.delete(check);
+        reject(
+          Error("missing SDK event: " + JSON.stringify(rows.slice(from))),
+        );
+      }, 3000);
+      listeners.add(check);
+      check();
+    });
+  return { c, rows, wait };
+}
+
 test(
   "real SDK honors session env, streams, permissions, empty-result notice and reload",
   { timeout: 15000 },
   async () => {
-    const c = await provider({ checkVersion: async () => "1.5.15" }).connect({
-      versions: [1],
-      capabilities: ["prompt.message", "session.persistence", "permission"],
-      launch: {
-        command: process.execPath,
-        args: ["-e", mock],
-        env: { PATH: process.env.PATH! },
-      },
-    });
-    const rows: ProviderEvent[] = [],
-      listeners = new Set<() => void>();
-    c.onEvent((e) => {
-      rows.push(e);
-      for (const f of [...listeners]) f();
-    });
-    const wait = (p: (e: ProviderEvent) => boolean, from = 0) =>
-      new Promise<ProviderEvent>((resolve, reject) => {
-        const check = () => {
-          const e = rows.slice(from).find(p);
-          if (e) {
-            clearTimeout(t);
-            listeners.delete(check);
-            resolve(e);
-          }
-        };
-        const t = setTimeout(() => {
-          listeners.delete(check);
-          reject(
-            Error("missing SDK event: " + JSON.stringify(rows.slice(from))),
-          );
-        }, 3000);
-        listeners.add(check);
-        check();
-      });
+    const { c, rows, wait } = await connectMock(mock);
     const config = {
       cwd: tmpdir(), // must exist: "/tmp" is not a directory on every Windows drive
       env: { FIXTURE_SESSION_VALUE: "session-preserved" },
@@ -184,6 +191,65 @@ test(
     }
   },
 );
+
+const promptMock = String.raw`
+const { appendFileSync } = require('node:fs');
+const send = m => console.log(JSON.stringify({ jsonrpc: '2.0', ...m }));
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') send({ id, result: { protocolVersion: 1, agentCapabilities: {
+    loadSession: true, _meta: { antigravity: { systemPrompt: { append: true } } }
+  } } });
+  if (method === 'session/new' || method === 'session/load') {
+    appendFileSync(process.argv[1], JSON.stringify({ method, params }) + '\n');
+    send({ id, result: method === 'session/new' ? { sessionId: 'native-1' } : {} });
+    send({ method: 'session/update', params: { sessionId: 'native-1',
+      update: { sessionUpdate: 'available_commands_update', availableCommands: [] } } });
+  }
+  if (method === 'session/close') send({ id, result: {} });
+});`;
+
+test("real SDK sends the system prompt only on session/new, never on repeated loads", { timeout: 15000 }, async () => {
+  const log = join(tmpdir(), `agy-open-${crypto.randomUUID()}.jsonl`);
+  const { c, wait } = await connectMock(promptMock, log);
+  const openAndClose = async (sessionId: string, systemPrompt: string, history: "replay" | "skip",
+    persistence?: ProviderPersistence) => {
+    await c.send({
+      type: "session.open", requestId: `open-${sessionId}`, sessionId, history, persistence,
+      config: { cwd: tmpdir(), env: {}, mcpServers: {}, settings: {}, persist: true, systemPrompt },
+    });
+    const opened = await wait(e => e.type === "session.opened" && e.sessionId === sessionId);
+    assert.ok(opened.type === "session.opened" && opened.persistence);
+    await wait(e => e.type === "session.ready" && e.sessionId === sessionId);
+    await c.send({ type: "session.close", requestId: `close-${sessionId}`, sessionId });
+    await wait(e => e.type === "session.closed" && e.sessionId === sessionId);
+    return opened.persistence;
+  };
+  try {
+    const persistence = await openAndClose("create", "ALPHA", "skip");
+    const resumed = await openAndClose("resume", "BETA", "replay", persistence);
+    await openAndClose("again", "ALPHA", "skip", resumed);
+    await openAndClose("empty", "EMPTY", "skip", { version: 1, data: { sessionId: "" } });
+    await openAndClose("legacy", "LEGACY", "skip", { version: 1, data: { conversationId: "legacy" } });
+
+    const frames = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(frames.map(frame => frame.method), [
+      "session/new", "session/load", "session/load", "session/new", "session/new",
+    ]);
+    const [created, replay, skip, empty, legacy] = frames;
+    assert.equal(created.params._meta.antigravity.systemPrompt.append, "ALPHA");
+    for (const { params } of [replay, skip]) {
+      assert.equal(params.sessionId, "native-1");
+      assert.equal(params._meta?.antigravity?.systemPrompt, undefined);
+    }
+    assert.equal(empty.params._meta.antigravity.systemPrompt.append, "EMPTY");
+    assert.equal(legacy.params._meta.antigravity.systemPrompt.append, "LEGACY");
+  } finally {
+    await c.close();
+    await rm(log, { force: true });
+  }
+});
+
 test("missing CLI is not reported available", async () => {
   assert.equal(
     (
