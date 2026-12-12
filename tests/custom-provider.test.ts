@@ -5,9 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
-import { CUSTOM_PROVIDER_ID, DEFAULT_PROVIDER_ID, provider } from "../server/provider.ts";
+import { provider } from "../server/provider.ts";
+import { DEFAULT_PROVIDER_ID } from "../server/provider-config.ts";
 import { Usage } from "../server/usage.ts";
 
+const CUSTOM_PROVIDER_ID = "better-paseo-antigravity-research";
 const fixture = fileURLToPath(new URL("./custom-wrapper-fixture.mjs", import.meta.url));
 
 test("provider identity options are independent and leave defaults unchanged", () => {
@@ -106,12 +108,14 @@ test("custom wrapper supports inspect, status, connected turns and session usage
 
   const usage = new Usage();
   t.after(() => usage.dispose());
-  const source = usage.registration();
+  const source = usage.registration(p);
   const scope = { kind: "session" as const, provider: CUSTOM_PROVIDER_ID, launch, env: {} };
   const accounts = await source.discover(scope);
   assert.equal(accounts.length, 1);
-  assert.deepEqual(accounts, await source.discover({ kind: "global", launch }));
-  assert.deepEqual(accounts, await source.discover({ ...scope, provider: DEFAULT_PROVIDER_ID }));
+  assert.equal(source.provider, CUSTOM_PROVIDER_ID);
+  assert.deepEqual(await source.discover({ kind: "global", launch }), []);
+  assert.deepEqual(await source.discover({ ...scope, provider: DEFAULT_PROVIDER_ID }), []);
+  assert.deepEqual(await source.discover({ ...scope, launch: undefined }), []);
   const report = await source.fetch(accounts[0]!.input);
   assert.equal(report.status, "available");
   if (report.status === "available") assert.equal(report.windows[0]?.usedPct, 48);

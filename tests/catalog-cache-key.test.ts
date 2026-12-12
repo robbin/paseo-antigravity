@@ -5,7 +5,10 @@ import { createHash } from "node:crypto";
 import { modeMetadataFingerprint } from "../server/vendor.ts";
 import type { ProviderCatalogOptions, ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import { createCatalogCacheKey, getCatalogCacheKey } from "../server/catalog-cache-key.ts";
-import { CUSTOM_PROVIDER_ID, DEFAULT_PROVIDER_ID, provider } from "../server/provider.ts";
+import { provider } from "../server/provider.ts";
+import { DEFAULT_PROVIDER_ID } from "../server/provider-config.ts";
+
+const CUSTOM_PROVIDER_ID = "better-paseo-antigravity-work";
 
 const launch: ProviderLaunch = {
   command: "/opt/bin/agy",

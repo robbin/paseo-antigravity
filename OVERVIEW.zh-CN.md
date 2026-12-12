@@ -82,7 +82,9 @@ Google 于 2026 年 12 月 1 日更新 Antigravity 服务条款，明确允许�
 
 ## 可选分身 Provider
 
-插件同时注册五个可选自定义槽位（`better-paseo-antigravity-custom` 以及 `better-paseo-antigravity-custom-2` 至 `better-paseo-antigravity-custom-5`），仅在 `~/.paseo/config.json` 的 `agents.providers` 下配置对应 ID 后激活；未配置的槽位默认隐藏。它们可以连接自定义 CLI 包装器、多 Bot 共享大脑 ACP 代理或独立账号／配置，同时保留原有纯净版 `better-paseo-antigravity`。
+在 `agents.providers` 中按需添加 `better-paseo-antigravity-<名称>`，无需预留槽位或连续编号。名称以小写英文字母或数字开头，后续可用小写英文字母、数字和连字符。用 `label` 设置中文等显示名称。保留主 Provider `better-paseo-antigravity`，不要给其他插件使用此前缀。
+
+插件启动或重载时会在本机读取并解析 `$PASEO_HOME/config.json`（默认 `~/.paseo/config.json`），只按 Provider ID、`enabled` 和 `extends` 判断注册范围。此步骤不会保存、记录或发送配置内容；启动命令和环境仍由 Paseo 解析。文件缺失、无法读取或 JSON 无效时，插件只注册主 Provider。
 
 将以下条目合并到现有配置，替换为自己的绝对路径：
 
@@ -90,27 +92,27 @@ Google 于 2026 年 12 月 1 日更新 Antigravity 服务条款，明确允许�
 {
   "agents": {
     "providers": {
-      "better-paseo-antigravity-custom": {
+      "better-paseo-antigravity-work": {
         "label": "Antigravity · 共享大脑",
         "command": ["/absolute/path/to/agy-wrapper", "acp", "--disable-telemetry"],
         "env": {
           "ANTIGRAVITY_HOME": "/absolute/path/to/secondary-profile"
         }
       },
-      "better-paseo-antigravity-custom-2": {
-        "label": "Antigravity · Bot 2",
-        "command": ["/absolute/path/to/wanda", "-p", "bot2", "acp-proxy", "acp", "--disable-telemetry", "--process-per-session"]
+      "better-paseo-antigravity-research": {
+        "label": "Antigravity · 研究助手",
+        "command": ["/absolute/path/to/wanda", "-p", "research", "acp-proxy", "acp", "--disable-telemetry", "--process-per-session"]
       }
     }
   }
 }
 ```
 
-`label` 覆写显示名称，`command` 完整替换启动命令，`env` 提供包装器或账号配置。不要添加 `extends: "acp"`：这里覆写的是本插件已注册的 Provider，而不是另外创建通用 ACP Provider。修改后运行 `paseo reload`，对后续启动生效；删除对应条目并重载即可再次隐藏。
+不要设置 `extends`，插件会忽略带有该字段或 `enabled: false` 的条目。`extends: "acp"` 会改走通用 ACP，无法使用本插件的加固。`command` 完整替换启动命令，`env` 提供账号或包装器配置。保存后依次执行 `paseo reload` 和 `paseo plugin reload better-paseo-antigravity`（使用实际安装 ID）。增删或改名都需要重载插件；改名会产生新的 Provider 身份。请先结束进行中的会话。
 
-所有分身槽位完全复用主 Provider 的稳定性加固，共享同一套宿主级 `stall-recovery`、`mcp-lazy-proxy` 和 `usage-quota` 设置，不增加设置页面。目录缓存按 Provider ID 隔离；未知包装器仍采用逐目标发现。分身 ID 本身不隔离登录态，独立账号需由包装器／环境配置实现。包装器与代理可接触会话数据和启动环境，只应使用可信实现。
+自定义 Provider 复用主 Provider 的稳定性加固，共享同一套宿主级 `stall-recovery`、`mcp-lazy-proxy` 和 `usage-quota` 设置，不增加设置页面。目录缓存按 Provider ID 隔离；未知包装器仍采用逐目标发现。分身 ID 本身不隔离登录态，独立账号需由包装器／环境配置实现。包装器与代理可接触会话数据和启动环境，只应使用可信实现。
 
-包装器须保留官方 CLI 契约：启动参数包含 `acp`；版本探测会将 `acp` 及后续参数替换为 `--version`，须报告底层 `agy >=1.5.15` 的版本；套餐用量查询则替换为 `-p /usage --output-format json`。两者均保留 `acp` 之前的前缀参数，ACP 标准输出不得混入日志。全局用量仍使用主 Provider，会话用量兼容主 Provider 与全部五个分身槽位，保留账号去重、共享关闭开关及自定义 ACP 数据目录防护。不支持用量查询的包装器可通过共享的套餐用量开关关闭全部入口的查询。
+包装器须保留官方 CLI 契约：启动参数包含 `acp`；版本探测会将 `acp` 及后续参数替换为 `--version`，须报告底层 `agy >=1.5.15` 的版本；套餐用量查询则替换为 `-p /usage --output-format json`。两者均保留 `acp` 之前的前缀参数，ACP 标准输出不得混入日志。每个 Provider 都有自己的用量源和启动配置缓存。全局发现只查询主 Provider；自定义 Provider 在 Paseo 提供会话启动信息时查询，缺少信息时不回退到默认账号。同一登录态在不同 Provider 下可能分别显示和查询。自定义 ACP 数据目录防护对每个入口都生效。若包装器不支持用量查询，可用共享开关关闭全部入口的查询。
 
 ## 隐私与边界
 

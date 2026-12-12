@@ -5,35 +5,39 @@ import {
   createRecoverySettingsStore,
   createUsageSettingsStore,
 } from "./server/settings-store";
-import { CUSTOM_PROVIDER_IDS, provider } from "./server/provider";
+import { provider } from "./server/provider";
+import { configuredProviderIds, CUSTOM_PREFIX } from "./server/provider-config";
 import { Usage } from "./server/usage";
 
 export default function contribute(server: PluginServerContext) {
-  const recoverySettings = server.registerSettings(stallRecoverySettings);
-  const settingsStore = createRecoverySettingsStore(recoverySettings);
-  const usageSettings = server.registerSettings(usageQuotaSettings);
-  const usageSettingsStore = createUsageSettingsStore(usageSettings);
-  const usage = new Usage({ settingsStore: usageSettingsStore });
+  const settingsStore = createRecoverySettingsStore(server.registerSettings(stallRecoverySettings));
+  const usageSettingsStore = createUsageSettingsStore(server.registerSettings(usageQuotaSettings));
   const mcpProxyStore = createMcpProxySettingsStore(server.registerSettings(mcpLazyProxySettings));
+  const usages: Usage[] = [];
 
-  server.registerUsageSource(usage.registration());
-  server.registerProvider(provider({ settingsStore, mcpProxyStore }));
-  for (const [index, customId] of CUSTOM_PROVIDER_IDS.entries()) {
-    const slotLabel = index === 0 ? "Custom" : `Custom ${index + 1}`;
-    server.registerProvider(
-      provider({
-        id: customId,
-        label: `Better Paseo Antigravity (${slotLabel})`,
-        description:
-          "Optional Antigravity custom provider slot activated when configured under agents.providers in ~/.paseo/config.json (for a custom CLI wrapper, ACP proxy, or secondary profile). Reuses all Better Paseo Antigravity hardening.",
+  function register(id?: string) {
+    const registration = provider({
+      settingsStore,
+      mcpProxyStore,
+      ...(id && {
+        id,
+        label: `Better Paseo Antigravity (${id.slice(CUSTOM_PREFIX.length)})`,
+        description: "Configured Antigravity CLI wrapper, ACP proxy or profile.",
         requiresConfiguration: true,
-        settingsStore,
-        mcpProxyStore,
       }),
-    );
+    });
+    server.registerProvider(registration);
+    // Paseo strips launch from other providers' usage sources. Isolate the
+    // launch cache per owner too, while sharing the host-wide kill switch.
+    const usage = new Usage({ settingsStore: usageSettingsStore });
+    usages.push(usage);
+    server.registerUsageSource(usage.registration(registration));
   }
+
+  register();
+  for (const id of configuredProviderIds()) register(id);
   return () => {
-    usage.dispose();
+    for (const usage of usages) usage.dispose();
     settingsStore.dispose();
     usageSettingsStore.dispose();
     mcpProxyStore.dispose();
