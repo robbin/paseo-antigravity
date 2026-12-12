@@ -1,5 +1,16 @@
 # Better Paseo Antigravity validation
 
+## 0.13.0 release: omit `antigravity.systemPrompt.append` on `session/load`
+
+- Fixes [#19](https://github.com/robbin/paseo-antigravity/issues/19): `vendor.sessionOpen` now mirrors the SDK's `readNativeSessionId` + truthiness branch (`persistence.data` is a non-null, non-array object with a non-empty string `sessionId`) and sends `_meta.antigravity.systemPrompt.append` only on `session/new`, omitting it on `session/load`.
+- Documented the trade-off in `README.md` (`Known Boundaries`): resumed and externally imported sessions retain their persisted prompt; later `daemon.appendSystemPrompt` or prompt-plugin changes apply only to new sessions.
+- Live `agy 1.5.30` verification (isolated `--gemini-dir`, three fresh `agy acp` processes):
+  - `session/new` with `MARKER_ALPHA_111` persisted it in `trajectory_metadata_blob` and delivered it in `gen_metadata`.
+  - Fresh-process `session/load` with `MARKER_BETA_222` left `trajectory_metadata_blob` unchanged but stacked both `ALPHA` and `BETA` in `gen_metadata` (`cachedReadTokens: 0`).
+  - Fresh-process `session/load` omitting `antigravity.systemPrompt` (both with empty `_meta: {}` and with SDK `0.17.3`'s `_meta: { _paseo: { systemPrompt: "MARKER_BETA_222" } }`) kept `ALPHA` intact with zero `BETA` in `gen_metadata` and restored prompt-cache hits (`cachedReadTokens: 7379` / `7403`).
+- macOS release checks (2026-12-12): `pnpm typecheck` and `git diff --check` passed. `pnpm test` (SDK `0.17.3`): 808 passed, 10 Windows-only skipped, 0 failed. `pnpm test:current` (SDK `0.20.3`): 843 passed, 10 Windows-only skipped, 0 failed.
+- No production daemon reload, interactive desktop/mobile UI test, or Windows CI run during local prep.
+
 ## 0.12.0 release: named custom providers and session quota ownership
 
 - Replaces the fixed provider list with startup discovery from `agents.providers`. The plugin reads the local Paseo config synchronously because the server contribution must finish before the daemon snapshots its provider catalog. Discovery keeps only matching IDs, skipping disabled entries and entries with `extends`. It does not pass configuration values into launches or log parser errors. The host resolves overrides.
