@@ -1,5 +1,14 @@
 # Better Paseo Antigravity validation
 
+## 0.12.0 release: named custom providers and session quota ownership
+
+- Replaces the fixed provider list with startup discovery from `agents.providers`. The plugin reads the local Paseo config synchronously because the server contribution must finish before the daemon snapshots its provider catalog. Discovery keeps only matching IDs, skipping disabled entries and entries with `extends`. It does not pass configuration values into launches or log parser errors. The host resolves overrides.
+- Each registration owns a separate usage source and launch cache. Session discovery requires a matching provider and a host-supplied launch; only the main source accepts global discovery. This respects Paseo's session launch filtering in [publishUsageSources](https://github.com/getpaseo/paseo/blob/v0.21.1/packages/server/src/server/plugins/index.ts#L995-L1028). A shared login can have separate reports across providers.
+- Isolated macOS smoke test (Paseo `0.21.1`, temporary daemon home, relay off, mock ACP wrapper): main plus seven named providers available. Sent a test prompt through each custom provider; each agent-scoped usage refresh returned exactly its own source with 48% weekly usage from the fixture. The first host-wide refresh queried the main provider and the one active custom session, not the six unused profiles. Renaming a provider followed by daemon config reload and plugin reload removed the old ID and made the new ID available. The daemon rejected a dotted ID during setup; test fixtures and discovery now follow the narrower config naming rules.
+- macOS release checks (2026-12-12): `pnpm typecheck`, `git diff --check`, and JSON configuration examples passed. Final `pnpm test` (SDK `0.17.3`): 786 passed, 10 Windows-only skipped. Final `pnpm test:current` (SDK `0.20.3`): 821 passed, 10 Windows-only skipped. No failures or cancellations in the final run.
+- The first SDK `0.20.3` run observed two preflight list requests instead of one in the unchanged 300 ms hung-upstream case (`tests/mcp-proxy.test.ts:299`). The isolated file passed all 30 tests, then both full suites passed without changing proxy code, timeouts or assertions.
+- No production daemon reload, live account request, or interactive desktop/mobile or Windows testing.
+
 ## 0.11.0 release: upstream provider parity and `agy >= 1.5.26` MCP lazy-proxy unwrapping
 
 - Aligns provider capabilities with Paseo's built-in Antigravity provider while preserving Better Paseo Antigravity's stability hardening, opt-in Full access (`autoAcceptMode.default: false`), `--disable-telemetry`, automatic plan-quota refresh (`server/usage.ts` unchanged), and `requirements.paseo: ">=0.17.3"`:
