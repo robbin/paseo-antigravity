@@ -141,11 +141,11 @@ paseo plugin update better-paseo-antigravity
    - **Proxy the injected Paseo MCP tools** (default: **Off**): Usually unnecessary on agy >= 1.5.26, which natively lazy-loads client MCP tools; retained for older versions that silently drop large session-injected tools. See [Paseo MCP Lazy Proxy](#paseo-mcp-lazy-proxy-opt-in).
    - **Directly listed tools**: Shown when the proxy is enabled. Tool names separated by commas or spaces (up to 32) that stay listed under their own names; the default is eight Paseo orchestration tools. Tools contributed by other plugins are never assumed, so add them here yourself. Applies to sessions created or reconnected afterwards; an open session keeps its tool list.
 
-## Optional custom provider
+## Optional custom providers
 
-The plugin also registers `better-paseo-antigravity-custom`, hidden unless that ID is configured under `agents.providers` in `~/.paseo/config.json`. It keeps the default `better-paseo-antigravity` provider unchanged while offering a second entry for a custom CLI wrapper, shared-brain ACP proxy, or secondary account/profile.
+The plugin also registers five optional custom provider slots (`better-paseo-antigravity-custom` and `better-paseo-antigravity-custom-2` through `better-paseo-antigravity-custom-5`), each hidden unless that ID is configured under `agents.providers` in `~/.paseo/config.json`. They keep the default `better-paseo-antigravity` provider unchanged while offering additional entries for custom CLI wrappers, multi-bot shared-brain ACP proxies, or secondary accounts/profiles.
 
-Merge an entry like this into your existing configuration (use your own absolute paths):
+Merge entries like these into your existing configuration (use your own absolute paths):
 
 ```json
 {
@@ -157,17 +157,21 @@ Merge an entry like this into your existing configuration (use your own absolute
         "env": {
           "ANTIGRAVITY_HOME": "/absolute/path/to/secondary-profile"
         }
+      },
+      "better-paseo-antigravity-custom-2": {
+        "label": "Antigravity · Bot 2",
+        "command": ["/absolute/path/to/wanda", "-p", "bot2", "acp-proxy", "acp", "--disable-telemetry", "--process-per-session"]
       }
     }
   }
 }
 ```
 
-Do not add `extends: "acp"`: this is an override of the plugin's registered provider, not a separate generic ACP provider. `label` changes its display name; `command` replaces the entire launch command; `env` supplies wrapper/profile configuration. Run `paseo reload` after editing; changes apply to future launches. Remove this entry and reload to hide it again.
+Do not add `extends: "acp"`: these are overrides of the plugin's registered providers, not separate generic ACP providers. `label` changes the display name; `command` replaces the entire launch command; `env` supplies wrapper/profile configuration. Run `paseo reload` after editing; changes apply to future launches. Remove an entry and reload to hide that slot again.
 
-Both entries use exactly the same hardened provider implementation and host-level `stall-recovery`, `mcp-lazy-proxy`, and `usage-quota` settings; no extra settings page is added. Catalog identities are separated by provider ID, while unknown wrappers still use per-target discovery. A second provider ID alone does not isolate login state: configure the wrapper/environment for a separate account if needed, and only use trusted wrappers/proxies because they receive session data and the launch environment.
+All slots use exactly the same hardened provider implementation and host-level `stall-recovery`, `mcp-lazy-proxy`, and `usage-quota` settings; no extra settings page is added. Catalog identities are separated by provider ID, while unknown wrappers still use per-target discovery. A custom provider ID alone does not isolate login state: configure the wrapper/environment for a separate account if needed, and only use trusted wrappers/proxies because they receive session data and the launch environment.
 
-The wrapper must preserve the official CLI contract: the launch arguments must contain `acp`, version probes replace `acp` and following arguments with `--version` (reporting the underlying `agy >=1.5.15`), and plan usage replaces them with `-p /usage --output-format json`. Any prefix arguments are preserved. ACP stdout must remain protocol-only. Global usage discovery still uses the main provider; session usage supports both providers and retains account deduplication, the shared off switch, and the custom ACP data-directory guard. Wrappers that cannot serve usage can use the shared Plan quota usage toggle to disable queries for both entries.
+The wrapper must preserve the official CLI contract: the launch arguments must contain `acp`, version probes replace `acp` and following arguments with `--version` (reporting the underlying `agy >=1.5.15`), and plan usage replaces them with `-p /usage --output-format json`. Any prefix arguments are preserved. ACP stdout must remain protocol-only. Global usage discovery still uses the main provider; session usage supports the main provider and all five custom slots, retaining account deduplication, the shared off switch, and the custom ACP data-directory guard. Wrappers that cannot serve usage can use the shared Plan quota usage toggle to disable queries across all entries.
 
 ## Plan-Quota Usage & Terms of Service (`v0.7.0`)
 

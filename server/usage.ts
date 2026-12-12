@@ -12,7 +12,9 @@ import {
   type UsageSourceRegistration,
 } from "@getpaseo/plugin/server/usage";
 import { stopProcessGroup } from "./process-group";
-import { CUSTOM_PROVIDER_ID, DEFAULT_PROVIDER_ID } from "./provider";
+import { ALL_PROVIDER_IDS, DEFAULT_PROVIDER_ID } from "./provider";
+
+const KNOWN_PROVIDER_IDS = new Set<string>(ALL_PROVIDER_IDS);
 import type { UsageSettingsSnapshot, UsageSettingsStore } from "./settings-store";
 
 const DEFAULT_TIMEOUT_MS = 18_000;
@@ -484,14 +486,13 @@ export class Usage {
       icon: "icon.svg",
       input,
       provider: DEFAULT_PROVIDER_ID,
-      providers: [DEFAULT_PROVIDER_ID, CUSTOM_PROVIDER_ID],
+      providers: [...ALL_PROVIDER_IDS],
       discover: async (scope) => {
         await this.ensureSettingsLoaded();
         // Synchronous snapshot read after the final await: zero microtask gap before return.
         const snapshot = this.currentSnapshotSync();
         if (!snapshot || !isAllowedSnapshot(snapshot)) return [];
-        if (scope.kind === "session" &&
-            scope.provider !== DEFAULT_PROVIDER_ID && scope.provider !== CUSTOM_PROVIDER_ID)
+        if (scope.kind === "session" && !KNOWN_PROVIDER_IDS.has(scope.provider))
           return [];
         if (!scope.launch) return [];
         const launch = {

@@ -81,7 +81,7 @@ test("contribute registers shared host settings, usage, and default plus opt-in 
     ],
   );
 
-  assert.equal(providers.length, 2);
+  assert.equal(providers.length, 6);
   const registration = providers[0]!;
   assert.equal(registration.id, "better-paseo-antigravity");
   assert.equal(registration.label, "Better Paseo Antigravity");
@@ -90,22 +90,31 @@ test("contribute registers shared host settings, usage, and default plus opt-in 
   assert.equal(typeof registration.status, "function");
   assert.equal(typeof registration.getCatalogCacheKey, "function");
   assert.equal("requiresConfiguration" in registration, false);
-  const custom = providers[1]!;
-  assert.equal(custom.id, "better-paseo-antigravity-custom");
-  assert.equal(custom.label, "Better Paseo Antigravity (Custom)");
-  assert.equal(custom.requiresConfiguration, true);
-  assert.match(custom.description!, /Optional second Antigravity provider/);
-  assert.deepEqual(custom.command, registration.command);
-  assert.equal(typeof custom.connect, "function");
-  assert.equal(typeof custom.status, "function");
-  assert.equal(typeof custom.getCatalogCacheKey, "function");
+  const expectedCustomIds = [
+    ["better-paseo-antigravity-custom", "Better Paseo Antigravity (Custom)"],
+    ["better-paseo-antigravity-custom-2", "Better Paseo Antigravity (Custom 2)"],
+    ["better-paseo-antigravity-custom-3", "Better Paseo Antigravity (Custom 3)"],
+    ["better-paseo-antigravity-custom-4", "Better Paseo Antigravity (Custom 4)"],
+    ["better-paseo-antigravity-custom-5", "Better Paseo Antigravity (Custom 5)"],
+  ] as const;
+  for (const [index, [expectedId, expectedLabel]] of expectedCustomIds.entries()) {
+    const custom = providers[index + 1]!;
+    assert.equal(custom.id, expectedId);
+    assert.equal(custom.label, expectedLabel);
+    assert.equal(custom.requiresConfiguration, true);
+    assert.match(custom.description!, /Optional Antigravity custom provider slot/);
+    assert.deepEqual(custom.command, registration.command);
+    assert.equal(typeof custom.connect, "function");
+    assert.equal(typeof custom.status, "function");
+    assert.equal(typeof custom.getCatalogCacheKey, "function");
+  }
 
   assert.equal(usageSources.length, 1);
   const usageSource = usageSources[0]!;
   assert.equal(usageSource.id, "better-paseo-antigravity");
   assert.equal(usageSource.label, "Better Paseo Antigravity");
   assert.equal(usageSource.provider, "better-paseo-antigravity");
-  assert.deepEqual(usageSource.providers, [registration.id, custom.id]);
+  assert.deepEqual(usageSource.providers, providers.map((p) => p.id));
 
   // Enabled by default -> discovers launch; toggling usage-quota off disables discovery immediately.
   const launch = { command: process.execPath, args: ["acp"], env: {} };
