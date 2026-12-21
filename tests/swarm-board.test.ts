@@ -964,3 +964,128 @@ test("createSwarmWatchHandler refreshes target periodically, survives transient 
     await done;
   }
 });
+
+test("readSwarmBoardState caches unchanged files, stays racy-safe on same-size overwrites, invalidates on update/delete, and bounds cache", async () => {
+  const { utimes } = await import("node:fs/promises");
+  const appDataDir = path.join(TMP_ROOT, "stat-cache-app");
+  const sessionId = "cache-sess";
+  const oldDate = new Date(Date.now() - 2500);
+
+  const membersFile = swarmPath(appDataDir, sessionId, "members.json");
+  const boardFile = swarmPath(appDataDir, sessionId, "board.jsonl");
+  const rootTranscript = transcriptPath(appDataDir, sessionId);
+  const childTranscript = transcriptPath(appDataDir, "cache-sub");
+
+  await writeFileEnsured(
+    membersFile,
+    JSON.stringify({
+      title: "Cache Swarm",
+      members: { a: { conversation_id: "worker-a", phase: "working", killed: false } },
+    }),
+  );
+  await utimes(membersFile, oldDate, oldDate);
+
+  await writeFileEnsured(
+    boardFile,
+    JSON.stringify({ seq: 1, agent: "a", text: "first", time: "2026-12-21T00:00:00Z" }) + "\n",
+  );
+  await utimes(boardFile, oldDate, oldDate);
+
+  await writeFileEnsured(
+    childTranscript,
+    JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "done" }) + "\n",
+  );
+  await utimes(childTranscript, oldDate, oldDate);
+
+  await writeFileEnsured(
+    rootTranscript,
+    [
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "invoke_subagent", args: { Role: '"Sub"' } }],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "GENERIC",
+        status: "DONE",
+        content: 'Created the following subagent:\n{"conversationId":"cache-sub"}',
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "SYSTEM_MESSAGE",
+        content: "<SYSTEM_MESSAGE>\n[Message] sender=cache-sub content=done\n</SYSTEM_MESSAGE>",
+      }),
+    ].join("\n") + "\n",
+  );
+  await utimes(rootTranscript, oldDate, oldDate);
+
+  const snap1 = await readSwarmBoardState(appDataDir, sessionId);
+  assert.ok(snap1);
+  assert.equal(snap1.members[0]?.phase, "working");
+  assert.deepEqual(snap1.subagents.map((s) => s.conversationId), ["cache-sub"]);
+  assert.equal(snap1.subagents[0]?.status, "idle");
+
+  // Cache hit returns identical snapshot.
+  const snap2 = await readSwarmBoardState(appDataDir, sessionId);
+  assert.deepEqual(snap2, snap1);
+
+  // Adding cache-sub to members.json excludes it from subagents even while cached root transcript stays unchanged.
+  await writeFileEnsured(
+    membersFile,
+    JSON.stringify({
+      title: "Cache Swarm",
+      members: {
+        a: { conversation_id: "worker-a", phase: "working", killed: false },
+        b: { conversation_id: "cache-sub", phase: "waiting", killed: false },
+      },
+    }),
+  );
+  const snapExcluded = await readSwarmBoardState(appDataDir, sessionId);
+  assert.ok(snapExcluded);
+  assert.deepEqual(snapExcluded.subagents, []);
+
+  // Racy same-size in-place overwrite ("working" -> "waiting") must be observed immediately.
+  const racySession = "racy-sess";
+  const racyMembers = swarmPath(appDataDir, racySession, "members.json");
+  await writeFileEnsured(
+    racyMembers,
+    JSON.stringify({ members: { a: { conversation_id: "wa", phase: "working", killed: false } } }),
+  );
+  const racy1 = await readSwarmBoardState(appDataDir, racySession);
+  assert.equal(racy1?.members[0]?.phase, "working");
+  await writeFileEnsured(
+    racyMembers,
+    JSON.stringify({ members: { a: { conversation_id: "wa", phase: "waiting", killed: false } } }),
+  );
+  const racy2 = await readSwarmBoardState(appDataDir, racySession);
+  assert.equal(racy2?.members[0]?.phase, "waiting");
+
+  // Removing members.json restores cache-sub and invalidates cached jsonFileCache entry.
+  await rm(membersFile, { force: true });
+  const snapAfterDelete = await readSwarmBoardState(appDataDir, sessionId);
+  assert.ok(snapAfterDelete);
+  assert.deepEqual(snapAfterDelete.members, []);
+  assert.deepEqual(snapAfterDelete.subagents.map((s) => s.conversationId), ["cache-sub"]);
+
+  // Updating board.jsonl invalidates boardPostsCache.
+  await writeFileEnsured(
+    boardFile,
+    [
+      JSON.stringify({ seq: 1, agent: "a", text: "first", time: "2026-12-21T00:00:00Z" }),
+      JSON.stringify({ seq: 2, agent: "a", text: "second", time: "2026-12-21T00:00:01Z" }),
+    ].join("\n") + "\n",
+  );
+  const snapAfterBoard = await readSwarmBoardState(appDataDir, sessionId);
+  assert.equal(snapAfterBoard?.totalBoardCount, 2);
+
+  // Bounded LRU eviction: reading > 64 distinct backdated swarm.json files succeeds cleanly.
+  for (let i = 0; i < 70; i += 1) {
+    const id = `evict-${i}`;
+    const metaFile = swarmPath(appDataDir, id, "swarm.json");
+    await writeFileEnsured(metaFile, JSON.stringify({ swarm_id: `sw-${i}` }));
+    await utimes(metaFile, oldDate, oldDate);
+    const snap = await readSwarmBoardState(appDataDir, id);
+    assert.equal(snap?.swarmId, `sw-${i}`);
+  }
+});
