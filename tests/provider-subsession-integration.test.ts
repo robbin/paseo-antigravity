@@ -304,3 +304,144 @@ test("provider emits subagent and swarm worker subsessions after parent open, re
     .filter((e) => "sessionId" in e && (e.sessionId === subagentId || e.sessionId === workerId || e.sessionId === worker2Id));
   assert.deepEqual(afterCloseChild, []);
 });
+
+test("provider delays initial subagent session.opened past session.ready, cancels on early close, and flushes on first prompt", async (t) => {
+  const root = makeTempRoot("provider-subagent-delay-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const script = createFixtureScript(root);
+  const appDataDir = path.join(root, "app-data");
+  const rootBrainDir = path.join(appDataDir, "brain", "native-root", ".system_generated");
+  const swarmDir = path.join(rootBrainDir, "swarm");
+  const workerId = "worker-delay-1111-2222-3333-444444444444";
+  mkdirSync(swarmDir, { recursive: true });
+  writeFileSync(
+    path.join(swarmDir, "members.json"),
+    JSON.stringify({
+      title: "Delay Swarm",
+      members: {
+        builder: { conversation_id: workerId, role: "author", phase: "working", killed: false },
+      },
+    }),
+  );
+
+  // 1) Delayed emission fires after subagentReadyDelayMs, not immediately upon session.ready.
+  {
+    const { store: localActivityStore } = createFakeLocalActivityStore(true);
+    const conn = await provider({
+      checkVersion: async () => "1.6.1",
+      localActivityStore,
+      subagentReadyDelayMs: 80,
+    }).connect({
+      versions: [1],
+      capabilities: ["prompt.message", "session.persistence", "session.subsession"],
+      launch: {
+        command: process.execPath,
+        args: [script, `--app-data-dir=${appDataDir}`],
+        env: { PATH: process.env.PATH ?? "" },
+      },
+    });
+    const events: ProviderEvent[] = [];
+    conn.onEvent((event) => events.push(event));
+    await conn.send({
+      type: "session.open",
+      requestId: "open-delay-1",
+      sessionId: "s-delay",
+      history: "replay",
+      persistence: { version: 1, data: { sessionId: "native-root" } },
+      config: { cwd: root, env: {}, settings: {}, mcpServers: {}, persist: true },
+    });
+    await waitFor(events, (e) => e.type === "session.ready" && e.sessionId === "s-delay");
+    await sleep(25);
+    assert.equal(
+      events.some((e) => e.type === "session.opened" && e.sessionId === workerId),
+      false,
+    );
+    await waitFor(events, (e) => e.type === "session.opened" && e.sessionId === workerId);
+    await conn.close();
+    localActivityStore.dispose();
+  }
+
+  // 2) Early session.close before settle delay cancels the timer so child session.opened never fires.
+  {
+    const { store: localActivityStore } = createFakeLocalActivityStore(true);
+    const conn = await provider({
+      checkVersion: async () => "1.6.1",
+      localActivityStore,
+      subagentReadyDelayMs: 120,
+    }).connect({
+      versions: [1],
+      capabilities: ["prompt.message", "session.persistence", "session.subsession"],
+      launch: {
+        command: process.execPath,
+        args: [script, `--app-data-dir=${appDataDir}`],
+        env: { PATH: process.env.PATH ?? "" },
+      },
+    });
+    const events: ProviderEvent[] = [];
+    conn.onEvent((event) => events.push(event));
+    await conn.send({
+      type: "session.open",
+      requestId: "open-delay-2",
+      sessionId: "s-cancel",
+      history: "replay",
+      persistence: { version: 1, data: { sessionId: "native-root" } },
+      config: { cwd: root, env: {}, settings: {}, mcpServers: {}, persist: true },
+    });
+    await waitFor(events, (e) => e.type === "session.ready" && e.sessionId === "s-cancel");
+    await conn.send({ type: "session.close", requestId: "close-cancel", sessionId: "s-cancel" });
+    await waitFor(events, (e) => e.type === "session.closed" && e.sessionId === "s-cancel");
+    await sleep(180);
+    assert.equal(
+      events.some((e) => e.type === "session.opened" && e.sessionId === workerId),
+      false,
+    );
+    await conn.close();
+    localActivityStore.dispose();
+  }
+
+  // 3) Sending session.prompt while readyTimer is pending flushes readiness immediately.
+  {
+    const { store: localActivityStore } = createFakeLocalActivityStore(true);
+    const conn = await provider({
+      checkVersion: async () => "1.6.1",
+      localActivityStore,
+      subagentReadyDelayMs: 2000,
+    }).connect({
+      versions: [1],
+      capabilities: ["prompt.message", "session.persistence", "session.subsession"],
+      launch: {
+        command: process.execPath,
+        args: [script, `--app-data-dir=${appDataDir}`],
+        env: { PATH: process.env.PATH ?? "" },
+      },
+    });
+    const events: ProviderEvent[] = [];
+    conn.onEvent((event) => events.push(event));
+    await conn.send({
+      type: "session.open",
+      requestId: "open-delay-3",
+      sessionId: "s-flush",
+      history: "replay",
+      persistence: { version: 1, data: { sessionId: "native-root" } },
+      config: { cwd: root, env: {}, settings: {}, mcpServers: {}, persist: true },
+    });
+    await waitFor(events, (e) => e.type === "session.ready" && e.sessionId === "s-flush");
+    await conn.send({
+      type: "session.prompt",
+      sessionId: "s-flush",
+      prompt: {
+        clientMessageId: "flush-msg",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Hello" }] },
+      },
+    });
+    await waitFor(
+      events,
+      (e) => e.type === "session.opened" && e.sessionId === workerId,
+      0,
+      1000,
+    );
+    await conn.close();
+    localActivityStore.dispose();
+  }
+});

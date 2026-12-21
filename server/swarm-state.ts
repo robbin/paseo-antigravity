@@ -1,10 +1,75 @@
-import { open } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { open, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { SwarmMember, SwarmMemberPhase, SwarmPlan } from "../shared/swarm";
 import { isSafeSessionId, trimmedString } from "./subagent-transcript";
 
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_FILE_CACHE_ENTRIES = 64;
+const FILE_CACHE_RACY_MS = 50;
+
+interface CachedFileEntry<T> {
+  fingerprint: string;
+  value: T;
+}
+
+interface LoadedFileEntry<T> {
+  fingerprint: string;
+  mtimeMs: number;
+  value: T;
+}
+
+const jsonFileCache = new Map<string, CachedFileEntry<{ data: unknown; mtimeMs: number }>>();
+
+function fileFingerprint(info: BigIntStats): string {
+  return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+}
+
+function setBoundedCache<T>(
+  cache: Map<string, CachedFileEntry<T>>,
+  key: string,
+  entry: CachedFileEntry<T>,
+): void {
+  cache.delete(key);
+  cache.set(key, entry);
+  while (cache.size > MAX_FILE_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+async function readWithStatCache<T>(
+  cache: Map<string, CachedFileEntry<T>>,
+  filePath: string,
+  loader: () => Promise<LoadedFileEntry<T> | null>,
+): Promise<T | null> {
+  const startedAt = Date.now();
+  const preInfo = await stat(filePath, { bigint: true }).catch(() => null);
+  if (!preInfo || !preInfo.isFile()) {
+    cache.delete(filePath);
+    return null;
+  }
+  const preFp = fileFingerprint(preInfo);
+  const cached = cache.get(filePath);
+  if (cached && cached.fingerprint === preFp) {
+    cache.delete(filePath);
+    cache.set(filePath, cached);
+    return cached.value;
+  }
+  const loaded = await loader();
+  if (!loaded) {
+    cache.delete(filePath);
+    return null;
+  }
+  if (startedAt - loaded.mtimeMs >= FILE_CACHE_RACY_MS) {
+    setBoundedCache(cache, filePath, { fingerprint: loaded.fingerprint, value: loaded.value });
+  } else {
+    cache.delete(filePath);
+  }
+  return loaded.value;
+}
 
 const rawSwarmMemberSchema = z.object({
   conversation_id: z.string().min(1),
@@ -89,18 +154,25 @@ function normalizePhase(
 async function readJsonFile(
   filePath: string,
 ): Promise<{ data: unknown; mtimeMs: number } | null> {
-  let handle;
-  try {
-    handle = await open(filePath, "r");
-    const info = await handle.stat();
-    if (!info.isFile() || info.size > MAX_JSON_BYTES) return null;
-    const raw = await handle.readFile({ encoding: "utf8" });
-    return { data: JSON.parse(raw), mtimeMs: info.mtimeMs };
-  } catch {
-    return null;
-  } finally {
-    await handle?.close();
-  }
+  return readWithStatCache(jsonFileCache, filePath, async () => {
+    let handle;
+    try {
+      handle = await open(filePath, "r");
+      const info = await handle.stat({ bigint: true });
+      if (!info.isFile() || info.size > BigInt(MAX_JSON_BYTES)) return null;
+      const raw = await handle.readFile({ encoding: "utf8" });
+      const mtimeMs = Number(info.mtimeMs);
+      return {
+        fingerprint: fileFingerprint(info),
+        mtimeMs,
+        value: { data: JSON.parse(raw), mtimeMs },
+      };
+    } catch {
+      return null;
+    } finally {
+      await handle?.close();
+    }
+  });
 }
 
 export interface SwarmMembersAndPlan {

@@ -1648,3 +1648,45 @@ test("readSwarmMembersAndPlan parses phases, desired_state, wake_mode, workspace
   assert.equal(byName.get("m_des_killed")?.phase, "killed");
   assert.equal(byName.get("m_unknown")?.phase, "unknown");
 });
+
+test("readSwarmMembersAndPlan caches unchanged JSON files, stays racy-safe, invalidates on delete, and bounds cache", async () => {
+  const { rm, utimes } = await import("node:fs/promises");
+  const ws = await makeWorkspace("swarm-members-cache");
+  const oldDate = new Date(Date.now() - 2500);
+
+  const membersFile = swarmFile(ws.appDataDir, "cache-s", "members.json");
+  await writeSwarmJson(membersFile, {
+    title: "Cached",
+    members: { a: { conversation_id: "wa", phase: "working", killed: false } },
+  });
+  await utimes(membersFile, oldDate, oldDate);
+
+  const first = await readSwarmMembersAndPlan(ws.appDataDir, "cache-s");
+  assert.equal(first?.members[0]?.phase, "working");
+  const second = await readSwarmMembersAndPlan(ws.appDataDir, "cache-s");
+  assert.deepEqual(second, first);
+
+  // Racy same-size overwrite ("working" -> "waiting") must be observed immediately.
+  const racyFile = swarmFile(ws.appDataDir, "racy-s", "members.json");
+  await writeSwarmJson(racyFile, {
+    members: { a: { conversation_id: "wa", phase: "working", killed: false } },
+  });
+  assert.equal((await readSwarmMembersAndPlan(ws.appDataDir, "racy-s"))?.members[0]?.phase, "working");
+  await writeSwarmJson(racyFile, {
+    members: { a: { conversation_id: "wa", phase: "waiting", killed: false } },
+  });
+  assert.equal((await readSwarmMembersAndPlan(ws.appDataDir, "racy-s"))?.members[0]?.phase, "waiting");
+
+  // Delete invalidates cache.
+  await rm(membersFile, { force: true });
+  assert.equal(await readSwarmMembersAndPlan(ws.appDataDir, "cache-s"), null);
+
+  // Bounded LRU eviction across > 64 distinct backdated files.
+  for (let i = 0; i < 70; i += 1) {
+    const id = `evict-${i}`;
+    const file = swarmFile(ws.appDataDir, id, "members.json");
+    await writeSwarmJson(file, { title: `T-${i}`, members: {} });
+    await utimes(file, oldDate, oldDate);
+    assert.equal((await readSwarmMembersAndPlan(ws.appDataDir, id))?.title, `T-${i}`);
+  }
+});
