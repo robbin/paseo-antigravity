@@ -4,11 +4,12 @@ import { isAbsolute } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import { runAcpProvider } from "@getpaseo/plugin/server/acp";
 import type {
-  ProviderRegistration,
   ProviderConnection,
   ProviderEvent,
   ProviderInput,
+  ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
+import { toWireSteerBlocks } from "./wire-steer";
 import {
   createTransport,
   type Context,
@@ -225,6 +226,7 @@ export function provider(
       const starting = new Set<{ controller: AbortController; done: Promise<ProxyStart> }>();
       const listeners = new Set<(e: ProviderEvent) => void>();
       const transports = new Map<string, OwnedTransport>();
+      const sessionCapabilities = new Map<string, readonly string[]>();
       const failures = new Map<string, string>();
       // All host request IDs share the SDK acknowledgement namespace, not only
       // Stop IDs. Reserve before dispatch to reject collisions in either order.
@@ -511,6 +513,13 @@ export function provider(
           )
             e = { ...e, error: { ...e.error, message: reason } };
         }
+        if (e.type === "session.closed" || e.type === "session.runtime_failed") {
+          sessionCapabilities.delete(e.sessionId);
+          replacements.delete(e.sessionId);
+        }
+        if (e.type === "session.opened" && !e.parentSessionId) {
+          sessionCapabilities.set(e.sessionId, e.capabilities);
+        }
         if (e.type === "session.closed") {
           transports.delete(e.sessionId);
           failures.delete(e.sessionId);
@@ -600,6 +609,68 @@ export function provider(
           if (input.type === "catalog" && input.cwd !== undefined && !isAbsolute(input.cwd))
             return Promise.reject(new Error(invalidCatalogCwd));
           if (!automatic) recovery.userInput(input);
+          if (
+            !automatic &&
+            input.type === "session.prompt" &&
+            input.prompt.delivery === "steer" &&
+            input.prompt.outputSchema === undefined
+          ) {
+            const transport = transports.get(input.sessionId);
+            const nativeSessionId = transport?.watch.turn?.nativeSessionId;
+            if (
+              transport?.usable &&
+              nativeSessionId &&
+              transport.canWireSteer(nativeSessionId)
+            ) {
+              const acpBlocks = toWireSteerBlocks(
+                input.prompt.input,
+                sessionCapabilities.get(input.sessionId) ?? core.capabilities,
+              );
+              if (acpBlocks) {
+                const turnId = transport.watch.turn?.turnId;
+                const clientMessageId = input.prompt.clientMessageId;
+                const userText = acpBlocks
+                  .filter(
+                    (block): block is { type: "text"; text: string } =>
+                      block.type === "text" && typeof block.text === "string",
+                  )
+                  .map((block) => block.text)
+                  .join("\n");
+                return transport.steerPrompt(nativeSessionId, acpBlocks).then((res) => {
+                  if (closed || transports.get(input.sessionId) !== transport) return;
+                  const activeTurnId = transport.watch.turn?.turnId ?? turnId;
+                  if (res.ok && activeTurnId) {
+                    emit({
+                      type: "timeline.item",
+                      sessionId: input.sessionId,
+                      item: {
+                        type: "user_message",
+                        id: clientMessageId,
+                        text: userText,
+                        clientMessageId,
+                      },
+                    });
+                    emit({
+                      type: "session.prompt_result",
+                      sessionId: input.sessionId,
+                      clientMessageId,
+                      result: { type: "steer", turnId: activeTurnId },
+                    });
+                  } else {
+                    emit({
+                      type: "session.prompt_result",
+                      sessionId: input.sessionId,
+                      clientMessageId,
+                      result: {
+                        type: "failed",
+                        error: { message: res.ok ? "No active turn for steer." : res.error },
+                      },
+                    });
+                  }
+                });
+              }
+            }
+          }
           const reservation: RequestState = {
             type: input.type,
             sessionId: "sessionId" in input ? input.sessionId : undefined,
@@ -737,6 +808,7 @@ export function provider(
               owned.clear();
               proxies.clear();
               transports.clear();
+              sessionCapabilities.clear();
               failures.clear();
               replacements.clear();
               stops.clear();

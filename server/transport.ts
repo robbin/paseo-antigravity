@@ -12,6 +12,7 @@ import { JOB_SETUP_FAILED, JOB_START_FAILED, windowsJobLaunch } from "./windows-
 import { MetaToolCalls } from "./meta-tool-calls";
 import { ambiguousServer } from "./mcp-tools";
 import type { McpProxy } from "./mcp-proxy";
+import { WireSteer, type WireSteerInbound, type WireSteerResult } from "./wire-steer";
 
 export interface Context {
   cwd: string;
@@ -34,6 +35,12 @@ export interface OwnedTransport {
   pid: number | undefined;
   watch: Watch;
   readonly usable: boolean;
+  canWireSteer(nativeSessionId?: string): boolean;
+  steerPrompt(
+    nativeSessionId: string,
+    prompt: readonly Record<string, unknown>[],
+    options?: { timeoutMs?: number },
+  ): Promise<WireSteerResult>;
 }
 const MAX_FRAME = 16 * 1024 * 1024;
 function parse(line: string): AcpStreamMessage {
@@ -107,6 +114,7 @@ export function createTransport(
     sentinel.once("end", exitedTree).once("close", exitedTree).once("error", exitedTree).resume();
   }
   const watch = new Watch(limits, stallConfig);
+  const wireSteer = new WireSteer();
   const toolResults = new ToolResultMapper();
   const definitions = new SubagentDefinitions();
   const metaToolCalls = new MetaToolCalls(context.mcpServerNames);
@@ -171,6 +179,7 @@ export function createTransport(
         }
       }
       releaseBoundary?.();
+      wireSteer.close(failure);
       toolResults.clear();
       definitions.clear();
       metaToolCalls.clear();
@@ -201,6 +210,17 @@ export function createTransport(
     controller.error(new Error(message));
     void close();
   };
+  const applyInbound = (step: WireSteerInbound, now: number) => {
+    if (step.handoff)
+      watch.handoffPrompt(step.handoff.sessionId, step.handoff.fromId, step.handoff.toId, now);
+    if (step.watchFrame) watch.observe("in", step.watchFrame, now);
+    if (!step.swallow && step.coreFrame)
+      controller.enqueue(toolResults.map(step.coreFrame));
+    if (step.synthetic) {
+      for (const frame of step.synthetic) controller.enqueue(frame);
+    }
+    if (step.followUp) applyInbound(step.followUp, now);
+  };
   const deliver = (wire: AcpStreamMessage) => {
     // Restore proxied Paseo calls first so the watch, the SDK and replay all see the real tool.
     // Restoring historical tool names is safe; applying today's schema to old inputs is not.
@@ -208,8 +228,7 @@ export function createTransport(
     const coerce = !metaToolsAmbiguous && context.metaTools === "proxy" && context.coerceToolArgs &&
       typeof nativeSessionId === "string" && !watch.replaying(nativeSessionId) ? context.coerceToolArgs : undefined;
     const frame = definitions.map(metaToolCalls.map(wire, restoreMetaTool, coerce));
-    watch.observe("in", frame, Date.now());
-    controller.enqueue(toolResults.map(frame));
+    applyInbound(wireSteer.inbound(frame), Date.now());
   };
   // agy >=1.5.15 finishes history before the load response. Preserve wire order;
   // a live session need not become quiet after that boundary.
@@ -349,6 +368,7 @@ export function createTransport(
       write(frame) {
         if (closed) throw new Error(failure ?? "Antigravity connection is closed.");
         loadBoundary.outgoing(frame);
+        wireSteer.observeOutbound(frame);
         watch.observe("out", frame, Date.now());
         const seq = watch.activity.writeStart("method" in frame ? frame.method : undefined, Date.now());
         const cancelWritten = "method" in frame && frame.method === "session/cancel" &&
@@ -421,12 +441,66 @@ export function createTransport(
     if (stdout.readableEnded) void endOutput();
     else drainThenClose();
   });
+  const usable = () => !closed && !failure && !ending && !exitInfo;
+  const canWireSteerNow = (nativeSessionId?: string): boolean => {
+    if (!usable()) return false;
+    const target = nativeSessionId ?? watch.turn?.nativeSessionId;
+    if (!target) return false;
+    const activePromptId = watch.steerTarget(target);
+    return wireSteer.canSteer(target, activePromptId);
+  };
+  const canWireSteer = (nativeSessionId?: string): boolean => {
+    if (!usable()) return false;
+    const target = nativeSessionId ?? watch.turn?.nativeSessionId;
+    if (!target) return false;
+    return canWireSteerNow(target) || wireSteer.hasPendingSteer(target);
+  };
+  let steerTail: Promise<void> = Promise.resolve();
+  const steerPromptOnce = (
+    nativeSessionId: string,
+    prompt: readonly Record<string, unknown>[],
+    options?: { timeoutMs?: number },
+  ): Promise<WireSteerResult> => {
+    if (!canWireSteerNow(nativeSessionId))
+      return Promise.resolve({ ok: false, error: "Wire steer is not available for this turn." });
+    if (stdin.destroyed)
+      return Promise.resolve({ ok: false, error: "Antigravity connection is closed." });
+    const started = wireSteer.begin(nativeSessionId, prompt, options?.timeoutMs);
+    if (!started.ok) return Promise.resolve(started);
+    try {
+      stdin.write(JSON.stringify(started.frame) + "\n", (error) => {
+        if (error) {
+          if (!closed) {
+            recordFailure("Antigravity stdin pipe closed.");
+            drainThenClose();
+          }
+          started.writeFailed();
+        }
+      });
+    } catch {
+      recordFailure("Failed to write to Antigravity stdin pipe.");
+      drainThenClose();
+      started.writeFailed();
+    }
+    return started.promise;
+  };
+  const steerPrompt = (
+    nativeSessionId: string,
+    prompt: readonly Record<string, unknown>[],
+    options?: { timeoutMs?: number },
+  ): Promise<WireSteerResult> => {
+    const run = steerTail.then(() => steerPromptOnce(nativeSessionId, prompt, options));
+    steerTail = run.then(() => undefined, () => undefined);
+    return run;
+  };
   return {
     stream,
     close,
     finished,
     pid: child.pid,
     watch,
-    get usable() { return !closed && !failure && !ending && !exitInfo; },
+    get usable() { return usable(); },
+    canWireSteer,
+    steerPrompt,
   };
 }

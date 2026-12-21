@@ -80,9 +80,15 @@ export class BackgroundTasks {
       (canEmitBackgroundText && input.IsDaemon === true) ||
       (name === "schedule" &&
         typeof input.CronExpression === "string" && input.CronExpression.trim().length > 0);
+    const isAsyncLaunch =
+      name === "invoke_subagent" ||
+      name === "schedule" ||
+      name === "swarm_wait" ||
+      name === "post_message" ||
+      (name === "swarm" && input.action === "add");
     const nextKind = old?.kind === "async" ? "async" :
       old?.kind === "command" || name === "run_command" ? "command" :
-      name === "invoke_subagent" || name === "schedule" ? "async" : "unknown";
+      isAsyncLaunch ? "async" : "unknown";
     // Name evidence may arrive in a frame without background text or exit data.
     if (old) old.kind = nextKind;
     const exit = record(update.rawOutput).exit_code;
@@ -92,7 +98,7 @@ export class BackgroundTasks {
       this.release(id);
       return;
     }
-    if (persistent || backgroundText || name === "invoke_subagent" || name === "schedule") {
+    if (persistent || backgroundText || isAsyncLaunch) {
       // Partial updates never downgrade a persistent guard or change its owner.
       this.pending.set(id, {
         scope: persistent || old?.scope === "transport" ? "transport" : "turn",

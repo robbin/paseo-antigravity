@@ -232,6 +232,11 @@ Costs and limits:
 - `agy` reserves `toolSummary`: it adds that field beside every tool's arguments, never sends it to the tool, and Paseo hides it. The proxy also strips a top-level `toolSummary` from `tool_call.arguments` (not from nested objects), so a proxied call delivers exactly what a direct call of that tool would, and exactly what the approval card shows. A Paseo tool that needs an argument of that name cannot receive it through `agy` either way.
 - See [VALIDATION.md](./VALIDATION.md) for the test matrix and verification notes.
 
+## Native wire steer and swarm background guards
+
+- When an active turn has an open wire `session/prompt` (including during `/swarm`, `invoke_subagent`, or deferred turns), `delivery: "steer"` prompts are forwarded directly over the ACP wire via serialized `session/prompt` handoffs without canceling the in-flight turn. Text, images (when `prompt.image` is negotiated), slash commands, and supported attachments are converted to ACP prompt blocks; unsupported shapes or `outputSchema` requests fall back to the SDK.
+- `swarm` and `swarm_wait` calls are tracked as turn-scoped background guards so SSE stall recovery does not interrupt waiting coordinators, and `swarm`, `post_message`, `read_board`, and `swarm_wait` render bounded plain-text tool cards without exposing raw board payloads or private files.
+
 ## Development
 
 ```bash

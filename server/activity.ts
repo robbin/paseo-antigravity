@@ -4,7 +4,10 @@ const methods = new Set(["initialize", "session/new", "session/load", "session/p
 // Classify at the log boundary: arbitrary MCP names (even names containing
 // an allowed token) and missing names all share one content-free category.
 function toolCategory(name: string | undefined) {
-  return name === "run_command" || name === "invoke_subagent" || name === "schedule" ? name : "other";
+  return name === "run_command" || name === "invoke_subagent" ||
+    name === "schedule" || name === "swarm"
+    ? name
+    : "other";
 }
 let nextTransportId = 0;
 export interface ActivityCounts {
@@ -28,6 +31,12 @@ export class Activity {
       text: 0, thought: 0, tool: 0, approval: 0, compaction: 0 };
   }
   end() { this.live = undefined; }
+  resetQuiet(now: number) {
+    const l = this.live;
+    if (!l) return;
+    l.last = now;
+    l.reported = false;
+  }
   get lastActivityAt() { return this.live?.last; }
   get hasPendingWrite() { return this.pending !== undefined; }
   requestStop(now: number): number {

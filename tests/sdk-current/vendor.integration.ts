@@ -100,12 +100,12 @@ test(`one-shot schedule holds its turn until the timer fires (wire prompt ${time
     input: { type: "message", content: [{ type: "text", text: "{}" }] } } });
   const receipt = await h.wait(e => e.type === "session.prompt_result" && e.clientMessageId === "steer");
   assert.ok(receipt.type === "session.prompt_result");
-  assert.equal(receipt.result.type, timer === "pending" ? "failed" : "steer");
-  if (receipt.result.type === "failed") assert.match(receipt.result.error.message, /deferred background tools/);
+  assert.equal(receipt.result.type, "steer");
   const end = await h.wait(e => e.type === "session.turn" && e.state === "completed");
   const fired = h.events.findIndex(e => e.type === "timeline.item" && e.item.type === "tool_call" &&
     e.item.callId === "timer" && e.item.status === "completed");
-  assert.ok(fired > h.events.indexOf(receipt) && fired < h.events.indexOf(end));
+  assert.ok(fired >= 0 && fired < h.events.indexOf(end));
+  if (timer === "deferred") assert.ok(fired > h.events.indexOf(receipt));
   assert.deepEqual(h.events.flatMap(e => e.type === "session.turn" ? [e.state] : []), ["started", "completed"]);
   assert.ok(!h.events.some(e => e.type === "session.notice" || e.type === "session.runtime_failed"));
 });
