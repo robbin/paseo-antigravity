@@ -12,6 +12,7 @@ import { JOB_SETUP_FAILED, JOB_START_FAILED, windowsJobLaunch } from "./windows-
 import { MetaToolCalls } from "./meta-tool-calls";
 import { ambiguousServer } from "./mcp-tools";
 import type { McpProxy } from "./mcp-proxy";
+import { PromptSanitizer } from "./prompt-sanitize";
 import { WireSteer, type WireSteerInbound, type WireSteerResult } from "./wire-steer";
 
 export interface Context {
@@ -114,6 +115,7 @@ export function createTransport(
     sentinel.once("end", exitedTree).once("close", exitedTree).once("error", exitedTree).resume();
   }
   const watch = new Watch(limits, stallConfig);
+  const promptSanitizer = new PromptSanitizer();
   const wireSteer = new WireSteer();
   const toolResults = new ToolResultMapper();
   const definitions = new SubagentDefinitions();
@@ -179,6 +181,7 @@ export function createTransport(
         }
       }
       releaseBoundary?.();
+      promptSanitizer.clear();
       wireSteer.close(failure);
       toolResults.clear();
       definitions.clear();
@@ -228,6 +231,7 @@ export function createTransport(
     const coerce = !metaToolsAmbiguous && context.metaTools === "proxy" && context.coerceToolArgs &&
       typeof nativeSessionId === "string" && !watch.replaying(nativeSessionId) ? context.coerceToolArgs : undefined;
     const frame = definitions.map(metaToolCalls.map(wire, restoreMetaTool, coerce));
+    promptSanitizer.observeInbound(frame);
     applyInbound(wireSteer.inbound(frame), Date.now());
   };
   // agy >=1.5.15 finishes history before the load response. Preserve wire order;
@@ -367,14 +371,15 @@ export function createTransport(
     writable: new WritableStream<AcpStreamMessage>({
       write(frame) {
         if (closed) throw new Error(failure ?? "Antigravity connection is closed.");
-        loadBoundary.outgoing(frame);
-        wireSteer.observeOutbound(frame);
-        watch.observe("out", frame, Date.now());
-        const seq = watch.activity.writeStart("method" in frame ? frame.method : undefined, Date.now());
-        const cancelWritten = "method" in frame && frame.method === "session/cancel" &&
-          "params" in frame && frame.params && typeof frame.params === "object" &&
-          "sessionId" in frame.params && typeof frame.params.sessionId === "string"
-          ? watch.beginCancelWrite(frame.params.sessionId) : undefined;
+        const outbound = promptSanitizer.sanitizeOutbound(frame);
+        loadBoundary.outgoing(outbound);
+        wireSteer.observeOutbound(outbound);
+        watch.observe("out", outbound, Date.now());
+        const seq = watch.activity.writeStart("method" in outbound ? outbound.method : undefined, Date.now());
+        const cancelWritten = "method" in outbound && outbound.method === "session/cancel" &&
+          "params" in outbound && outbound.params && typeof outbound.params === "object" &&
+          "sessionId" in outbound.params && typeof outbound.params.sessionId === "string"
+          ? watch.beginCancelWrite(outbound.params.sessionId) : undefined;
         return new Promise<void>((resolve, reject) => {
           let settled = false;
           const complete = (error?: Error | null) => {
@@ -390,7 +395,7 @@ export function createTransport(
           };
           rejectPendingWrite = () => complete(new Error("closed"));
           try {
-            stdin.write(JSON.stringify(frame) + "\n", error => {
+            stdin.write(JSON.stringify(outbound) + "\n", error => {
               if (settled) return;
               if (error && !closed) {
                 recordFailure("Antigravity stdin pipe closed.");
@@ -465,7 +470,8 @@ export function createTransport(
       return Promise.resolve({ ok: false, error: "Wire steer is not available for this turn." });
     if (stdin.destroyed)
       return Promise.resolve({ ok: false, error: "Antigravity connection is closed." });
-    const started = wireSteer.begin(nativeSessionId, prompt, options?.timeoutMs);
+    const sanitizedPrompt = promptSanitizer.sanitizePromptBlocks(nativeSessionId, prompt);
+    const started = wireSteer.begin(nativeSessionId, sanitizedPrompt, options?.timeoutMs);
     if (!started.ok) return Promise.resolve(started);
     try {
       stdin.write(JSON.stringify(started.frame) + "\n", (error) => {
