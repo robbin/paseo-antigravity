@@ -1,3 +1,4 @@
+import { defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const SwarmMemberPhaseSchema = z.enum(["working", "waiting", "stopped", "killed", "unknown"]);
@@ -18,6 +19,15 @@ export const SwarmMemberSchema = z.object({
 });
 export type SwarmMember = z.infer<typeof SwarmMemberSchema>;
 
+export const SwarmBoardPostSchema = z.object({
+  seq: z.number().int().nonnegative(),
+  agent: z.string(),
+  text: z.string(),
+  time: z.string(),
+  kind: z.string().optional(),
+});
+export type SwarmBoardPost = z.infer<typeof SwarmBoardPostSchema>;
+
 export const SwarmPlanThreadSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -32,3 +42,40 @@ export const SwarmPlanSchema = z.object({
   threads: z.array(SwarmPlanThreadSchema),
 });
 export type SwarmPlan = z.infer<typeof SwarmPlanSchema>;
+
+export const SwarmSubagentSummarySchema = z.object({
+  conversationId: z.string(),
+  role: z.string().optional(),
+  typeName: z.string().optional(),
+  status: z.enum(["running", "idle", "closed"]),
+  prompt: z.string().optional(),
+});
+export type SwarmSubagentSummary = z.infer<typeof SwarmSubagentSummarySchema>;
+
+export const SwarmBoardSnapshotSchema = z.object({
+  swarmId: z.string().optional(),
+  title: z.string().optional(),
+  backend: z.string().optional(),
+  createdAt: z.string().optional(),
+  plan: SwarmPlanSchema.optional(),
+  members: z.array(SwarmMemberSchema),
+  board: z.array(SwarmBoardPostSchema),
+  totalBoardCount: z.number().int().nonnegative(),
+  boardTruncated: z.boolean(),
+  subagents: z.array(SwarmSubagentSummarySchema),
+  updatedAt: z.string(),
+});
+export type SwarmBoardSnapshot = z.infer<typeof SwarmBoardSnapshotSchema>;
+
+export const SwarmWatchEventSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("disabled") }),
+  z.object({ status: z.literal("inactive") }),
+  z.object({ status: z.literal("active"), snapshot: SwarmBoardSnapshotSchema }),
+]);
+export type SwarmWatchEvent = z.infer<typeof SwarmWatchEventSchema>;
+
+export const swarmWatch = defineSubscription({
+  name: "antigravity.swarm.watch",
+  input: z.object({ agentId: z.string().min(1) }),
+  event: SwarmWatchEventSchema,
+});

@@ -1,0 +1,625 @@
+import * as PluginClient from "@getpaseo/plugin/client";
+import {
+  type PluginHostProps,
+  useSubscription,
+  useTranslation,
+} from "@getpaseo/plugin/client";
+import type { PluginSubscriptionContract } from "@getpaseo/plugin";
+import * as PluginUi from "@getpaseo/plugin/client/ui";
+import { type ComponentType, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import type { ZodType, input as ZodInput } from "zod";
+import { isOwnedProviderId } from "../shared/provider-id";
+import { messages } from "./messages";
+
+type PluginTheme = PluginHostProps["theme"];
+type WireInput<Value> = Value extends Uint8Array ? Uint8Array : Value;
+import {
+  type SwarmBoardSnapshot,
+  type SwarmMember,
+  type SwarmPanelInputContext,
+  type SwarmWatchEvent,
+  clipText,
+  formatBoardTime,
+} from "./swarm-board-panel";
+
+export interface ComposerPillPropsLike {
+  icon: string;
+  label: string;
+  title?: string;
+  disabled?: boolean;
+  onPress(): void | Promise<void>;
+}
+
+export interface WorkspaceLayoutOpenTarget {
+  panelId: string;
+  params?: Readonly<Record<string, string | number | undefined>>;
+}
+
+export type WorkspaceLayoutPlacement =
+  | { type: "beside" }
+  | { type: "explorer" }
+  | { type: "focused" };
+
+export interface WorkspaceLayoutOpenOptions {
+  placement?: WorkspaceLayoutPlacement;
+  intent?: "reveal" | "background" | "new";
+}
+
+export interface WorkspaceLayoutHandle {
+  open(target: WorkspaceLayoutOpenTarget, options?: WorkspaceLayoutOpenOptions): void;
+}
+
+export type UseWorkspaceLayoutHook = (workspaceId: string) => WorkspaceLayoutHandle | null | undefined;
+
+export interface AgentProviderSnapshotLike {
+  readonly provider?: string | null;
+}
+
+export type UseAgentHook = (
+  ref: string,
+  selector?: (agent: AgentProviderSnapshotLike) => string | null,
+) => string | AgentProviderSnapshotLike | null | undefined;
+
+export interface SwarmPillPopoverProps extends PluginHostProps {
+  workspaceId: string;
+  agentId: string;
+  close(): void;
+  openScreen(input: { screenId: string; params?: Record<string, string> }): void;
+}
+
+export interface SwarmPillViewProps {
+  theme: PluginTheme;
+  layout: PluginHostProps["layout"];
+  event?: SwarmWatchEvent | null;
+  loading?: boolean;
+  errorMessage?: string | null;
+  onOpenBoard?: () => void;
+  onPress?: () => void;
+  ComposerPillComponent?: ComponentType<ComposerPillPropsLike>;
+}
+
+export interface SwarmPillItemComponentProps extends PluginHostProps {
+  workspaceId: string;
+  agentId: string;
+  openScreen?: (input: { screenId: string; params?: Record<string, string> }) => void;
+  openPopover?: (Content: ComponentType<SwarmPillPopoverProps>) => void;
+  close?: () => void;
+}
+
+export interface SwarmPillItemOptions<
+  InputSchema extends ZodType = ZodType,
+  EventSchema extends ZodType = ZodType,
+> {
+  contract: PluginSubscriptionContract<InputSchema, EventSchema>;
+  panelId: string;
+  ComposerPillComponent?: ComponentType<ComposerPillPropsLike>;
+  useWorkspaceLayoutHook?: UseWorkspaceLayoutHook;
+  useAgentHook?: UseAgentHook;
+  mapInput?: (context: SwarmPanelInputContext) => WireInput<ZodInput<InputSchema>>;
+  onOpenBoard?: (context: { workspaceId: string; agentId: string; panelId: string }) => void;
+}
+
+function readOptionalExport<T>(namespace: object, name: string): T | undefined {
+  const value = (namespace as Readonly<Record<string, unknown>>)[name];
+  return typeof value === "function" ? (value as T) : undefined;
+}
+
+function selectAgentProvider(agent: AgentProviderSnapshotLike): string | null {
+  return typeof agent.provider === "string" ? agent.provider : null;
+}
+
+function extractAgentProvider(
+  value: string | AgentProviderSnapshotLike | null | undefined,
+): string | null {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object" && typeof value.provider === "string") {
+    return value.provider;
+  }
+  return null;
+}
+
+function memberPhaseColor(theme: PluginTheme, phase: SwarmMember["phase"]): string {
+  switch (phase) {
+    case "working":
+      return theme.colors.statusSuccess;
+    case "waiting":
+      return theme.colors.statusWarning;
+    case "killed":
+      return theme.colors.statusDanger;
+    case "stopped":
+    case "unknown":
+      return theme.colors.foregroundMuted;
+  }
+}
+
+interface SwarmActivitySummary {
+  snapshot: SwarmBoardSnapshot;
+  liveMembers: SwarmMember[];
+  workingMembers: number;
+  activeSubagents: number;
+  runningSubagents: number;
+  mode: "swarm" | "subagents";
+  tone: "muted" | "accent" | "success";
+}
+
+function summarizeSwarmActivity(event?: SwarmWatchEvent | null): SwarmActivitySummary | null {
+  if (!event || event.status !== "active") return null;
+  const { snapshot } = event;
+  const liveMembers = snapshot.members.filter((m) => !m.killed);
+  const workingMembers = liveMembers.filter((m) => m.phase === "working").length;
+  const activeSubagents = snapshot.subagents.filter((s) => s.status !== "closed").length;
+  const runningSubagents = snapshot.subagents.filter((s) => s.status === "running").length;
+
+  if (liveMembers.length === 0 && activeSubagents === 0) return null;
+
+  if (liveMembers.length > 0) {
+    return {
+      snapshot,
+      liveMembers,
+      workingMembers,
+      activeSubagents,
+      runningSubagents,
+      mode: "swarm",
+      tone: workingMembers > 0 ? "accent" : "muted",
+    };
+  }
+
+  return {
+    snapshot,
+    liveMembers,
+    workingMembers,
+    activeSubagents,
+    runningSubagents,
+    mode: "subagents",
+    tone: runningSubagents > 0 ? "success" : "muted",
+  };
+}
+
+function SwarmPillPopoverContent({
+  theme,
+  layout,
+  summary,
+  onOpenBoard,
+}: {
+  theme: PluginTheme;
+  layout: PluginHostProps["layout"];
+  summary: SwarmActivitySummary;
+  onOpenBoard?: () => void;
+}) {
+  const { t, locale } = useTranslation(messages);
+  const latestPosts = useMemo(
+    () =>
+      [...summary.snapshot.board]
+        .sort((a, b) => b.seq - a.seq)
+        .slice(0, 5),
+    [summary.snapshot.board],
+  );
+
+  return (
+    <View
+      style={{
+        backgroundColor: theme.colors.surface1,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        borderRadius: 10,
+        padding: layout.compact ? 10 : 12,
+        gap: 10,
+      }}
+    >
+      {summary.liveMembers.length > 0 ? (
+        <View style={{ gap: 6 }}>
+          <Text
+            accessibilityLanguage={locale}
+            style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}
+          >
+            {t("swarmMembersSection")}
+          </Text>
+          <View style={{ gap: 4 }}>
+            {summary.liveMembers.map((member) => (
+              <View
+                key={`${member.name}:${member.conversationId}`}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <Text
+                  accessibilityLanguage={locale}
+                  style={{ color: theme.colors.foreground, fontSize: 12 }}
+                >
+                  {member.name}
+                </Text>
+                <Text
+                  accessibilityLanguage={locale}
+                  style={{
+                    color: memberPhaseColor(theme, member.phase),
+                    fontSize: 11,
+                    fontWeight: "600",
+                  }}
+                >
+                  {member.phase === "working"
+                    ? t("swarmPhaseWorking")
+                    : member.phase === "waiting"
+                      ? t("swarmPhaseWaiting")
+                      : member.phase === "stopped"
+                        ? t("swarmPhaseStopped")
+                        : member.phase === "killed"
+                          ? t("swarmPhaseKilled")
+                          : t("swarmPhaseUnknown")}
+                </Text>
+              </View>
+            ))}
+          </View>
+        </View>
+      ) : null}
+
+      <View style={{ gap: 6 }}>
+        <Text
+          accessibilityLanguage={locale}
+          style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}
+        >
+          {t("swarmBoardSection")}
+        </Text>
+        {latestPosts.length === 0 ? (
+          <Text
+            accessibilityLanguage={locale}
+            style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+          >
+            {t("swarmEmptyBoard")}
+          </Text>
+        ) : (
+          <View style={{ gap: 6 }}>
+            {latestPosts.map((post) => (
+              <View
+                key={post.seq}
+                style={{
+                  backgroundColor: theme.colors.surface0,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  borderRadius: 8,
+                  padding: 8,
+                  gap: 2,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    justifyContent: "space-between",
+                    gap: 6,
+                  }}
+                >
+                  <Text
+                    accessibilityLanguage={locale}
+                    style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "600" }}
+                  >
+                    {`#${post.seq} ${post.agent}`}
+                  </Text>
+                  <Text
+                    accessibilityLanguage={locale}
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                  >
+                    {formatBoardTime(post.time)}
+                  </Text>
+                </View>
+                <Text
+                  accessibilityLanguage={locale}
+                  numberOfLines={2}
+                  style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+                >
+                  {clipText(post.text, 120)}
+                </Text>
+              </View>
+            ))}
+          </View>
+        )}
+      </View>
+
+      {onOpenBoard ? (
+        <Pressable
+          accessibilityRole="button"
+          onPress={onOpenBoard}
+          style={{
+            backgroundColor: theme.colors.accent,
+            borderRadius: 8,
+            paddingHorizontal: 12,
+            paddingVertical: 8,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Text
+            accessibilityLanguage={locale}
+            style={{
+              color: theme.colors.accentForeground,
+              fontSize: 12,
+              fontWeight: "600",
+            }}
+          >
+            {t("swarmOpenBoard")}
+          </Text>
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
+export function SwarmPillView({
+  theme,
+  layout,
+  event,
+  loading,
+  errorMessage,
+  onOpenBoard,
+  onPress,
+  ComposerPillComponent,
+}: SwarmPillViewProps) {
+  const { t, locale } = useTranslation(messages);
+  const [expanded, setExpanded] = useState(false);
+
+  const summary = useMemo(() => summarizeSwarmActivity(event), [event]);
+
+  if (loading || errorMessage || !summary) {
+    return null;
+  }
+
+  const label =
+    summary.mode === "swarm"
+      ? summary.workingMembers > 0
+        ? `${t("swarmPillLabel")} · ${t("swarmPillWorking", {
+            active: summary.workingMembers,
+            total: summary.liveMembers.length,
+          })}`
+        : `${t("swarmPillLabel")} · ${t("swarmPillIdle")}`
+      : summary.runningSubagents > 0
+        ? `${t("swarmSubagentsPillLabel")} · ${t("swarmPillWorking", {
+            active: summary.runningSubagents,
+            total: summary.activeSubagents,
+          })}`
+        : `${t("swarmSubagentsPillLabel")} · ${t("swarmPillIdle")}`;
+
+  if (ComposerPillComponent) {
+    return (
+      <ComposerPillComponent
+        icon="Network"
+        label={label}
+        title={summary.snapshot.title || t("swarmPanelTitle")}
+        onPress={onPress ?? (() => setExpanded((prev) => !prev))}
+      />
+    );
+  }
+
+  const popover = (
+    <SwarmPillPopoverContent
+      theme={theme}
+      layout={layout}
+      summary={summary}
+      onOpenBoard={onOpenBoard}
+    />
+  );
+
+  const pillBorderColor =
+    summary.tone === "accent"
+      ? theme.colors.accent
+      : summary.tone === "success"
+        ? theme.colors.statusSuccess
+        : theme.colors.border;
+
+  return (
+    <View style={{ gap: 6 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded }}
+        onPress={() => setExpanded((prev) => !prev)}
+        style={{
+          backgroundColor: theme.colors.surface1,
+          borderWidth: 1,
+          borderColor: pillBorderColor,
+          borderRadius: 999,
+          paddingHorizontal: 10,
+          paddingVertical: 5,
+          alignSelf: "flex-start",
+        }}
+      >
+        <Text
+          accessibilityLanguage={locale}
+          style={{
+            color: theme.colors.foreground,
+            fontSize: 12,
+            fontWeight: "600",
+          }}
+        >
+          {label}
+        </Text>
+      </Pressable>
+      {expanded ? popover : null}
+    </View>
+  );
+}
+
+export function createSwarmPillItem<
+  InputSchema extends ZodType,
+  EventSchema extends ZodType,
+>(
+  options: SwarmPillItemOptions<InputSchema, EventSchema>,
+): ComponentType<SwarmPillItemComponentProps> {
+  const ComposerPillComponent =
+    options.ComposerPillComponent ??
+    readOptionalExport<ComponentType<ComposerPillPropsLike>>(PluginUi, "ComposerPill");
+  const useWorkspaceLayoutHook =
+    options.useWorkspaceLayoutHook ??
+    readOptionalExport<UseWorkspaceLayoutHook>(PluginClient, "useWorkspaceLayout");
+  const useAgentHook =
+    options.useAgentHook ?? readOptionalExport<UseAgentHook>(PluginClient, "useAgent");
+
+  const defaultMapInput = (context: SwarmPanelInputContext) =>
+    ({
+      agentId: context.agentId ?? "",
+    }) as WireInput<ZodInput<InputSchema>>;
+
+  const mapInput = options.mapInput ?? defaultMapInput;
+
+  function SwarmPillItemSubscribed(props: SwarmPillItemComponentProps) {
+    const workspaceLayout = useWorkspaceLayoutHook ? useWorkspaceLayoutHook(props.workspaceId) : null;
+    const key = `${props.workspaceId}:${props.agentId}`;
+    const [state, setState] = useState<{ key: string; event: SwarmWatchEvent } | null>(null);
+    const latestEventRef = useRef<{ key: string; event: SwarmWatchEvent } | null>(null);
+    const popoverListenersRef = useRef<Set<() => void> | null>(null);
+    if (!popoverListenersRef.current) {
+      popoverListenersRef.current = new Set();
+    }
+    const layoutRef = useRef(workspaceLayout);
+    layoutRef.current = workspaceLayout;
+
+    const input = useMemo(
+      () => mapInput({ workspaceId: props.workspaceId, agentId: props.agentId }),
+      [props.workspaceId, props.agentId],
+    );
+
+    const subscription = useSubscription(options.contract, input, (nextEvent) => {
+      const next = { key, event: nextEvent as SwarmWatchEvent };
+      latestEventRef.current = next;
+      setState(next);
+      for (const listener of popoverListenersRef.current!) {
+        listener();
+      }
+    });
+
+    const event = state && state.key === key ? state.event : null;
+    const errorMessage = subscription.status === "error" ? subscription.error.message : null;
+    const loading = subscription.status === "connecting" && !event;
+
+    const openBoardFrom = (
+      workspaceId: string,
+      agentId: string,
+      closeFn?: () => void,
+      openScreenFn?: (input: { screenId: string; params?: Record<string, string> }) => void,
+    ) => {
+      if (options.onOpenBoard) {
+        options.onOpenBoard({ workspaceId, agentId, panelId: options.panelId });
+        closeFn?.();
+        return;
+      }
+      const layoutHandle = layoutRef.current;
+      if (layoutHandle && typeof layoutHandle.open === "function") {
+        try {
+          layoutHandle.open(
+            { panelId: options.panelId, params: { agentId } },
+            { placement: { type: "beside" } },
+          );
+          closeFn?.();
+          return;
+        } catch {
+          // Fall through if the host rejects the requested layout placement.
+        }
+      }
+      if (typeof openScreenFn === "function") {
+        try {
+          openScreenFn({
+            screenId: options.panelId,
+            params: { workspaceId, agentId },
+          });
+          closeFn?.();
+        } catch {
+          // Ignore unavailable navigation target on older hosts.
+        }
+      }
+    };
+
+    const PopoverContent = useMemo<ComponentType<SwarmPillPopoverProps>>(
+      () =>
+        function SwarmPillPopover(popoverProps: SwarmPillPopoverProps) {
+          const popoverKey = `${popoverProps.workspaceId}:${popoverProps.agentId}`;
+          const readLatest = () => {
+            const current = latestEventRef.current;
+            return current && current.key === popoverKey ? current : null;
+          };
+          const [popoverState, setPopoverState] = useState<{
+            key: string;
+            event: SwarmWatchEvent;
+          } | null>(readLatest);
+
+          useEffect(() => {
+            const sync = () => {
+              setPopoverState(readLatest());
+            };
+            sync();
+            const listeners = popoverListenersRef.current!;
+            listeners.add(sync);
+            return () => {
+              listeners.delete(sync);
+            };
+          }, [popoverKey]);
+
+          const currentEvent =
+            popoverState && popoverState.key === popoverKey
+              ? popoverState.event
+              : readLatest()?.event ?? null;
+          const summary = summarizeSwarmActivity(currentEvent);
+          if (!summary) return null;
+          return (
+            <SwarmPillPopoverContent
+              theme={popoverProps.theme}
+              layout={popoverProps.layout}
+              summary={summary}
+              onOpenBoard={() =>
+                openBoardFrom(
+                  popoverProps.workspaceId,
+                  popoverProps.agentId,
+                  popoverProps.close,
+                  popoverProps.openScreen,
+                )
+              }
+            />
+          );
+        },
+      [key],
+    );
+
+    if (ComposerPillComponent && typeof props.openPopover === "function") {
+      return (
+        <SwarmPillView
+          theme={props.theme}
+          layout={props.layout}
+          event={event}
+          loading={loading}
+          errorMessage={errorMessage}
+          ComposerPillComponent={ComposerPillComponent}
+          onPress={() => props.openPopover?.(PopoverContent)}
+        />
+      );
+    }
+
+    return (
+      <SwarmPillView
+        theme={props.theme}
+        layout={props.layout}
+        event={event}
+        loading={loading}
+        errorMessage={errorMessage}
+        onOpenBoard={() =>
+          openBoardFrom(props.workspaceId, props.agentId, props.close, props.openScreen)
+        }
+      />
+    );
+  }
+
+  function SwarmPillItemWithAgent(props: SwarmPillItemComponentProps) {
+    const selected = useAgentHook!(props.agentId, selectAgentProvider);
+    const provider = extractAgentProvider(selected);
+    if (provider !== null && !isOwnedProviderId(provider)) {
+      return null;
+    }
+    return <SwarmPillItemSubscribed {...props} />;
+  }
+
+  return function SwarmPillItem(props: SwarmPillItemComponentProps) {
+    if (!props.agentId) return null;
+    if (useAgentHook) {
+      return <SwarmPillItemWithAgent {...props} />;
+    }
+    return <SwarmPillItemSubscribed {...props} />;
+  };
+}

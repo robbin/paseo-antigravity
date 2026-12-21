@@ -32,6 +32,8 @@ import {
 } from "./settings-store";
 import { createMcpProxy, MetaToolCollision, paseoUpstream, type McpProxy } from "./mcp-proxy";
 import { ambiguousServer } from "./mcp-tools";
+import type { SessionRegistry } from "./session-registry";
+import { isSafeSessionId, resolveAntigravityAppDataDir } from "./subagent-transcript";
 import {
   createAntigravityActivityObserver,
   type ActivityObserver,
@@ -90,6 +92,7 @@ export function provider(
     mcpProxyStore?: McpProxySettingsStore;
     // Opt-in read-only local transcript and swarm subsession observer (off by default).
     localActivityStore?: LocalActivitySettingsStore;
+    sessionRegistry?: SessionRegistry;
     // Explicit dependency injection for a proxy that cannot start, never a daemon setting.
     createMcpProxy?: typeof createMcpProxy;
     // Test-only time scale override for converting stallTimeoutSeconds to ms.
@@ -230,6 +233,9 @@ export function provider(
       };
       const mcpProxyStore = testOptions.mcpProxyStore;
       const localActivityStore = testOptions.localActivityStore;
+      const sessionRegistry = testOptions.sessionRegistry;
+      const defaultAppDataDir = resolveAntigravityAppDataDir(launch);
+      if (defaultAppDataDir) sessionRegistry?.setDefaultAppDataDir(id, defaultAppDataDir);
       const waitStoreReady = async (target: { ready(): Promise<unknown> } | undefined) => {
         if (!target) return;
         let timer: ReturnType<typeof setTimeout> | undefined;
@@ -251,6 +257,7 @@ export function provider(
       const pendingReady = new Set<string>();
       const stopSessionActivity = (sessionId: string) => {
         pendingReady.delete(sessionId);
+        sessionRegistry?.unregister(sessionId);
         const activity = activities.get(sessionId);
         if (!activity) return;
         activities.delete(sessionId);
@@ -642,6 +649,17 @@ export function provider(
           };
           activities.set(e.sessionId, activity);
           openedActivity = { sessionId: e.sessionId, activity };
+          if (nativeSessionId && isSafeSessionId(nativeSessionId) && (!wrap || wrap.length === 0)) {
+            const appDataDir = resolveAntigravityAppDataDir(launch);
+            if (appDataDir) {
+              sessionRegistry?.register(e.sessionId, {
+                nativeSessionId,
+                appDataDir,
+                cwd: e.cwd,
+                providerId: id,
+              });
+            }
+          }
           if (subsessionEnabled && nativeSessionId) {
             const sessionId = e.sessionId;
             activity.observer = createAntigravityActivityObserver(

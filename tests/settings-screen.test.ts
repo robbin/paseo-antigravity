@@ -21,6 +21,10 @@ interface ClientHarness {
   // Defaults to ready and off: one extra switch after the other two sections.
   mcpSettingsState?: MockMcpState;
   localActivitySettingsState?: MockLocalActivityState;
+  subscriptionInputs?: unknown[];
+  subscriptionCalls?: unknown[];
+  subscriptionEvent?: unknown;
+  lastSubscriptionOnEvent?: (event: unknown) => void;
   toasts: Array<{ message: string; variant?: string }>;
   locale: string;
 }
@@ -30,9 +34,13 @@ const g = globalThis as unknown as { __paseoClientTestHarness?: ClientHarness; R
 g.React = React;
 const CLIENT_ENTRY_PATH = "../index.client.tsx";
 const SETTINGS_SCREEN_PATH = "../client/settings-screen.tsx";
+const SWARM_BOARD_PANEL_PATH = "../client/swarm-board-panel.tsx";
+const SWARM_PILL_PATH = "../client/swarm-pill.tsx";
 
 type ClientContributeFn = (client: {
   addSettingsScreen(contrib: { id: string; icon: unknown; title: unknown; Component: unknown }): () => void;
+  addAgentPanel(contrib: { id: string; icon: unknown; title: unknown; locations?: readonly string[]; Component: unknown }): () => void;
+  addComposerPillItem?: (contrib: { id: string; title: unknown; Component: unknown }) => () => void;
 }) => () => void | Promise<void>;
 type SettingsScreenComponent = (props: PluginSurfaceProps) => ReactElement | null;
 
@@ -68,6 +76,7 @@ registerHooks({
         format: "module",
         source: `
           export const Loading = "Loading";
+          export const ScrollView = "ScrollView";
           export const SettingsSection = "SettingsSection";
           export const SettingsCard = "SettingsCard";
           export const SettingsSwitch = "SettingsSwitch";
@@ -149,6 +158,32 @@ registerHooks({
               };
             }
             return harness.settingsState;
+          }
+          const deliveredSubscriptions = new WeakSet();
+          export function useSubscription(_contract, input, onEvent) {
+            const harness = globalThis.__paseoClientTestHarness;
+            const key = JSON.stringify(input);
+            if (!harness?.__seenSubKeys) harness && (harness.__seenSubKeys = new Set());
+            if (harness?.subscriptionCalls) {
+              harness.subscriptionCalls.push(input);
+            }
+            if (typeof onEvent === "function" && harness) {
+              harness.lastSubscriptionOnEvent = onEvent;
+            }
+            const seenKey = key;
+            if (harness?.subscriptionInputs && !harness.__seenSubKeys.has(seenKey)) {
+              harness.__seenSubKeys.add(seenKey);
+              harness.subscriptionInputs.push(input);
+            }
+            if (harness?.subscriptionEvent !== undefined && typeof onEvent === "function") {
+              if (!harness.__emittedSubKeys) harness.__emittedSubKeys = new Set();
+              if (!harness.__emittedSubKeys.has(seenKey)) {
+                harness.__emittedSubKeys.add(seenKey);
+                onEvent(harness.subscriptionEvent);
+              }
+              return { status: "connected" };
+            }
+            return { status: "connecting" };
           }
         `,
       };
@@ -354,26 +389,68 @@ const surfaceProps: PluginSurfaceProps = {
   layout: { compact: false, platform: "web" },
 };
 
-test("client entry registers stall-recovery settings screen and cleans up cleanly", async () => {
+test("client entry registers settings screen, swarm board panel, and optional composer pill item", async () => {
   const { default: contributeClient } = (await import(CLIENT_ENTRY_PATH)) as {
     default: ClientContributeFn;
   };
-  const registered: Array<{ id: string; icon: unknown; title: unknown; Component: unknown }> = [];
+  const settingsScreens: Array<{ id: string; icon: unknown; title: unknown; Component: unknown }> = [];
+  const agentPanels: Array<{ id: string; icon: unknown; title: unknown; locations?: readonly string[]; Component: unknown }> = [];
+  const pillItems: Array<{ id: string; title: unknown; Component: unknown }> = [];
   let removed = 0;
-  const cleanup = contributeClient({
+
+  // 0.17.3 host without addComposerPillItem
+  const cleanupLegacy = contributeClient({
     addSettingsScreen(contrib) {
-      registered.push(contrib);
+      settingsScreens.push(contrib);
+      return () => {
+        removed++;
+      };
+    },
+    addAgentPanel(contrib) {
+      agentPanels.push(contrib);
       return () => {
         removed++;
       };
     },
   });
-  assert.equal(registered.length, 1);
-  assert.equal(registered[0]!.id, "stall-recovery");
-  assert.equal(registered[0]!.icon, "SlidersHorizontal");
-  assert.equal(typeof registered[0]!.Component, "function");
-  await cleanup();
-  assert.equal(removed, 1);
+  assert.equal(settingsScreens.length, 1);
+  assert.equal(settingsScreens[0]!.id, "stall-recovery");
+  assert.equal(settingsScreens[0]!.icon, "SlidersHorizontal");
+  assert.equal(typeof settingsScreens[0]!.Component, "function");
+  assert.equal(agentPanels.length, 1);
+  assert.equal(agentPanels[0]!.id, "swarm-board");
+  assert.equal(agentPanels[0]!.icon, "Network");
+  assert.deepEqual(agentPanels[0]!.locations, ["workspace", "explorer"]);
+  assert.equal(typeof agentPanels[0]!.Component, "function");
+  await cleanupLegacy();
+  assert.equal(removed, 2);
+
+  // 0.22.0 host with addComposerPillItem
+  const cleanupCurrent = contributeClient({
+    addSettingsScreen(contrib) {
+      settingsScreens.push(contrib);
+      return () => {
+        removed++;
+      };
+    },
+    addAgentPanel(contrib) {
+      agentPanels.push(contrib);
+      return () => {
+        removed++;
+      };
+    },
+    addComposerPillItem(contrib) {
+      pillItems.push(contrib);
+      return () => {
+        removed++;
+      };
+    },
+  });
+  assert.equal(pillItems.length, 1);
+  assert.equal(pillItems[0]!.id, "swarm-status");
+  assert.equal(typeof pillItems[0]!.Component, "function");
+  await cleanupCurrent();
+  assert.equal(removed, 5);
 });
 
 test("settings screen renders loading, error, and invalid states including reset failure feedback", async () => {
@@ -1059,7 +1136,7 @@ test("local activity section handles loading, error, invalid, and ready toggle s
   (bannerReload.props.onPress as () => void)();
   assert.equal(reloads, 2);
 
-  // Ready toggle success and failure (defaults to disabled)
+  // Ready toggle success and failure
   const saved: Array<{ values: unknown; revision: string }> = [];
   let saveOk = true;
   g.__paseoClientTestHarness = {
@@ -1069,7 +1146,7 @@ test("local activity section handles loading, error, invalid, and ready toggle s
     localActivitySettingsState: {
       status: "ready",
       revision: "a-1",
-      values: { enabled: false },
+      values: { enabled: true },
       saving: false,
       saveError: null,
       save: async (values, revision) => {
@@ -1085,33 +1162,435 @@ test("local activity section handles loading, error, invalid, and ready toggle s
   const renderer = createRenderer();
   tree = renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
   const activitySwitch = findAll(tree, (n) => n.type === "SettingsSwitch")[3]!;
-  assert.equal(activitySwitch.props.value, false);
-  await (activitySwitch.props.onValueChange as (v: boolean) => Promise<void>)(true);
-  assert.deepEqual(saved[0], { values: { enabled: true }, revision: "a-1" });
-  assert.match(g.__paseoClientTestHarness.toasts[0]!.message, /enabled/i);
+  assert.equal(activitySwitch.props.value, true);
+  await (activitySwitch.props.onValueChange as (v: boolean) => Promise<void>)(false);
+  assert.deepEqual(saved[0], { values: { enabled: false }, revision: "a-1" });
+  assert.match(g.__paseoClientTestHarness.toasts[0]!.message, /disabled/i);
 
   saveOk = false;
   g.__paseoClientTestHarness.toasts = [];
   g.__paseoClientTestHarness.localActivitySettingsState = {
-    status: "ready",
-    revision: "a-2",
-    values: { enabled: true },
-    saving: false,
+    ...g.__paseoClientTestHarness.localActivitySettingsState!,
     saveError: "Revision conflict",
-    save: async (values, revision) => {
-      saved.push({ values, revision });
-      return saveOk;
-    },
-    reset: async () => true,
-    reload: async () => {
-      reloads++;
-    },
   };
   tree = renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
   const switchAfterErr = findAll(tree, (n) => n.type === "SettingsSwitch")[3]!;
-  await (switchAfterErr.props.onValueChange as (v: boolean) => Promise<void>)(false);
+  await (switchAfterErr.props.onValueChange as (v: boolean) => Promise<void>)(true);
   assert.equal(g.__paseoClientTestHarness.toasts.length, 0);
   assert.ok(textContent(tree).includes("Revision conflict"));
   (findAll(tree, (n) => n.type === "Pressable")[0]!.props.onPress as () => void)();
   assert.equal(reloads, 3);
+});
+
+test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill popover actions", async () => {
+  const { SwarmBoardView } = (await import(SWARM_BOARD_PANEL_PATH)) as {
+    SwarmBoardView: (props: Record<string, unknown>) => ReactElement | null;
+  };
+  const { SwarmPillView } = (await import(SWARM_PILL_PATH)) as {
+    SwarmPillView: (props: Record<string, unknown>) => ReactElement | null;
+  };
+  g.__paseoClientTestHarness = {
+    locale: "en",
+    toasts: [],
+    settingsState: {
+      status: "ready",
+      revision: "r",
+      values: { enabled: false, stallTimeoutSeconds: 300, maxContinuations: 3 },
+      saving: false,
+      saveError: null,
+      save: async () => true,
+      reset: async () => true,
+      reload: async () => {},
+    },
+  };
+
+  // Loading / error / disabled / inactive states on board
+  let boardTree = createRenderer().render(
+    React.createElement(SwarmBoardView, { theme: surfaceProps.theme, layout: surfaceProps.layout, loading: true }),
+  );
+  assert.equal(findAll(boardTree, (n) => n.type === "Loading").length, 1);
+
+  boardTree = createRenderer().render(
+    React.createElement(SwarmBoardView, {
+      theme: surfaceProps.theme,
+      layout: surfaceProps.layout,
+      errorMessage: "stream failed",
+    }),
+  );
+  assert.ok(textContent(boardTree).includes("stream failed"));
+
+  boardTree = createRenderer().render(
+    React.createElement(SwarmBoardView, {
+      theme: surfaceProps.theme,
+      layout: surfaceProps.layout,
+      event: { status: "disabled" },
+    }),
+  );
+  assert.ok(textContent(boardTree).includes("Local activity monitoring is disabled"));
+
+  boardTree = createRenderer().render(
+    React.createElement(SwarmBoardView, {
+      theme: surfaceProps.theme,
+      layout: surfaceProps.layout,
+      event: { status: "inactive" },
+    }),
+  );
+  assert.ok(textContent(boardTree).includes("No active swarm"));
+
+  // Active snapshot with plan, members, subagents, truncated board
+  const activeEvent = {
+    status: "active" as const,
+    snapshot: {
+      swarmId: "s1",
+      title: "Build Feature",
+      backend: "antigravity",
+      plan: {
+        goal: { title: "Ship UI", line: "Implement board and pill" },
+        tasks: { t1: "Settings section" },
+        threads: [{ id: "th1", title: "Client", goal: "UI components", tasks: ["t1"] }],
+      },
+      members: [
+        { name: "ui", conversationId: "c1", role: "author", model: "opus", workspaceMode: "share", phase: "working" as const, killed: false, lastReadSeq: 4, task: "Build panel" },
+        { name: "qa", conversationId: "c2", phase: "waiting" as const, killed: false },
+      ],
+      board: [
+        { seq: 1, agent: "ui", text: "First update", time: "2026-12-21T03:00:00Z", kind: "status" },
+        { seq: 2, agent: "qa", text: "Second update", time: "2026-12-21T03:01:00Z" },
+      ],
+      totalBoardCount: 10,
+      boardTruncated: true,
+      subagents: [{ conversationId: "sub1", role: "explorer", typeName: "research", status: "running" as const, prompt: "Inspect files" }],
+      updatedAt: "2026-12-21T03:01:00Z",
+    },
+  };
+
+  const boardRenderer = createRenderer();
+  boardTree = boardRenderer.render(
+    React.createElement(SwarmBoardView, { theme: surfaceProps.theme, layout: surfaceProps.layout, event: activeEvent }),
+  );
+  const fullBoardText = textContent(boardTree);
+  assert.ok(fullBoardText.includes("Build Feature"));
+  assert.ok(fullBoardText.includes("Ship UI"));
+  assert.ok(fullBoardText.includes("Settings section"));
+  assert.ok(fullBoardText.includes("explorer"));
+  assert.ok(fullBoardText.includes("Showing latest 2 of 10 posts."));
+  assert.ok(fullBoardText.indexOf("Second update") < fullBoardText.indexOf("First update"));
+
+  // Toggle sort order to oldest first and filter by agent "ui"
+  const pressables = findAll(boardTree, (n) => n.type === "Pressable");
+  (pressables[0]!.props.onPress as () => void)(); // sort button
+  boardTree = boardRenderer.render(
+    React.createElement(SwarmBoardView, { theme: surfaceProps.theme, layout: surfaceProps.layout, event: activeEvent }),
+  );
+  const oldestText = textContent(boardTree);
+  assert.ok(oldestText.indexOf("First update") < oldestText.indexOf("Second update"));
+  const uiFilter = findAll(boardTree, (n) => n.type === "Pressable").find((n) => textContent(n.children).trim() === "ui")!;
+  (uiFilter.props.onPress as () => void)();
+  boardTree = boardRenderer.render(
+    React.createElement(SwarmBoardView, { theme: surfaceProps.theme, layout: surfaceProps.layout, event: activeEvent }),
+  );
+  const filteredText = textContent(boardTree);
+  assert.ok(filteredText.includes("First update"));
+  assert.ok(!filteredText.includes("Second update"));
+
+  // Pill returns null when loading, error, disabled, inactive, or zero live members/subagents
+  assert.equal(createRenderer().render(React.createElement(SwarmPillView, { theme: surfaceProps.theme, layout: surfaceProps.layout, loading: true })).length, 0);
+  assert.equal(createRenderer().render(React.createElement(SwarmPillView, { theme: surfaceProps.theme, layout: surfaceProps.layout, errorMessage: "err" })).length, 0);
+  assert.equal(createRenderer().render(React.createElement(SwarmPillView, { theme: surfaceProps.theme, layout: surfaceProps.layout, event: { status: "disabled" } })).length, 0);
+  assert.equal(createRenderer().render(React.createElement(SwarmPillView, { theme: surfaceProps.theme, layout: surfaceProps.layout, event: { status: "inactive" } })).length, 0);
+  assert.equal(
+    createRenderer().render(
+      React.createElement(SwarmPillView, {
+        theme: surfaceProps.theme,
+        layout: surfaceProps.layout,
+        event: {
+          status: "active",
+          snapshot: {
+            members: [{ name: "done", conversationId: "c9", phase: "killed", killed: true }],
+            board: [],
+            totalBoardCount: 0,
+            boardTruncated: false,
+            subagents: [{ conversationId: "s9", status: "closed" }],
+            updatedAt: "2026-12-21T03:00:00Z",
+          },
+        },
+      }),
+    ).length,
+    0,
+  );
+
+  // Active pill shows Swarm · 1/2, expands popover, and triggers onOpenBoard
+  let opened = 0;
+  const pillRenderer = createRenderer();
+  let pillTree = pillRenderer.render(
+    React.createElement(SwarmPillView, {
+      theme: surfaceProps.theme,
+      layout: surfaceProps.layout,
+      event: activeEvent,
+      onOpenBoard: () => {
+        opened++;
+      },
+    }),
+  );
+  assert.ok(textContent(pillTree).includes("Swarm · 1/2"));
+  (findAll(pillTree, (n) => n.type === "Pressable")[0]!.props.onPress as () => void)();
+  pillTree = pillRenderer.render(
+    React.createElement(SwarmPillView, {
+      theme: surfaceProps.theme,
+      layout: surfaceProps.layout,
+      event: activeEvent,
+      onOpenBoard: () => {
+        opened++;
+      },
+    }),
+  );
+  assert.ok(textContent(pillTree).includes("Second update"));
+  const openBtn = findAll(pillTree, (n) => n.type === "Pressable")[1]!;
+  (openBtn.props.onPress as () => void)();
+  assert.equal(opened, 1);
+
+  // Subagents-only pill shows Agents · 1/1
+  const subOnlyTree = createRenderer().render(
+    React.createElement(SwarmPillView, {
+      theme: surfaceProps.theme,
+      layout: surfaceProps.layout,
+      event: {
+        status: "active",
+        snapshot: {
+          members: [],
+          board: [],
+          totalBoardCount: 0,
+          boardTruncated: false,
+          subagents: [{ conversationId: "sub1", status: "running" }],
+          updatedAt: "2026-12-21T03:00:00Z",
+        },
+      },
+    }),
+  );
+  assert.ok(textContent(subOnlyTree).includes("Agents · 1/1"));
+});
+
+test("SwarmBoardPanel and SwarmPillItem match 0.22.0 subscription, layout, ComposerPill, and popover contracts", async () => {
+  const { createSwarmBoardPanel } = (await import(SWARM_BOARD_PANEL_PATH)) as {
+    createSwarmBoardPanel: (options: { contract: unknown }) => (props: Record<string, unknown>) => ReactElement | null;
+  };
+  const { createSwarmPillItem } = (await import(SWARM_PILL_PATH)) as {
+    createSwarmPillItem: (options: {
+      contract: unknown;
+      panelId: string;
+      ComposerPillComponent?: unknown;
+      useWorkspaceLayoutHook?: (workspaceId: string) => { open(target: unknown, options?: unknown): void };
+      useAgentHook?: (
+        ref: string,
+        selector?: (agent: { provider?: string | null }) => string | null,
+      ) => string | { provider?: string | null } | null | undefined;
+    }) => (props: Record<string, unknown>) => ReactElement | null;
+  };
+  const { swarmWatch } = await import("../shared/swarm.ts");
+  const activeEvent = {
+    status: "active" as const,
+    snapshot: {
+      title: "SDK 0.22 Swarm",
+      members: [{ name: "integrator", conversationId: "c1", phase: "working" as const, killed: false }],
+      board: [{ seq: 1, agent: "integrator", text: "Wired", time: "2026-12-21T03:00:00Z" }],
+      totalBoardCount: 1,
+      boardTruncated: false,
+      subagents: [],
+      updatedAt: "2026-12-21T03:00:00Z",
+    },
+  };
+
+  // Empty agentId skips useSubscription and renders inactive/null.
+  g.__paseoClientTestHarness = {
+    locale: "en",
+    toasts: [],
+    subscriptionInputs: [],
+    subscriptionEvent: activeEvent,
+    settingsState: {
+      status: "ready",
+      revision: "r",
+      values: { enabled: false, stallTimeoutSeconds: 300, maxContinuations: 3 },
+      saving: false,
+      saveError: null,
+      save: async () => true,
+      reset: async () => true,
+      reload: async () => {},
+    },
+  };
+  const Panel = createSwarmBoardPanel({ contract: swarmWatch });
+  const emptyBoard = createRenderer().render(
+    React.createElement(Panel, { ...surfaceProps, workspaceId: "ws-1", params: { agentId: "" } }),
+  );
+  assert.ok(textContent(emptyBoard).includes("No active swarm"));
+  assert.equal(g.__paseoClientTestHarness.subscriptionInputs!.length, 0);
+
+  // Non-empty agentId passes exact { agentId } input (no workspaceId).
+  const activeBoard = createRenderer().render(
+    React.createElement(Panel, { ...surfaceProps, workspaceId: "ws-1", params: { agentId: "agent-42" } }),
+  );
+  assert.deepEqual(g.__paseoClientTestHarness.subscriptionInputs, [{ agentId: "agent-42" }]);
+  assert.ok(textContent(activeBoard).includes("SDK 0.22 Swarm"));
+
+  // ComposerPill + openPopover + useWorkspaceLayout(workspaceId) + open({ panelId, params: { agentId } }, { placement: { type: "beside" } }).
+  const layoutCalls: string[] = [];
+  const openCalls: Array<{ target: unknown; options: unknown }> = [];
+  let popoverClosed = 0;
+  let capturedPopover: ((props: Record<string, unknown>) => ReactElement | null) | undefined;
+  const PillItem = createSwarmPillItem({
+    contract: swarmWatch,
+    panelId: "swarm-board",
+    ComposerPillComponent: (props: Record<string, unknown>) =>
+      React.createElement("ComposerPill", props),
+    useWorkspaceLayoutHook: (workspaceId: string) => {
+      layoutCalls.push(workspaceId);
+      return {
+        open(target, options) {
+          openCalls.push({ target, options });
+        },
+      };
+    },
+  });
+
+  g.__paseoClientTestHarness.subscriptionInputs = [];
+  g.__paseoClientTestHarness.subscriptionCalls = [];
+  const emptyPill = createRenderer().render(
+    React.createElement(PillItem, { ...surfaceProps, workspaceId: "ws-1", agentId: "" }),
+  );
+  assert.equal(emptyPill.length, 0);
+  assert.equal(g.__paseoClientTestHarness.subscriptionInputs!.length, 0);
+  assert.equal(g.__paseoClientTestHarness.subscriptionCalls!.length, 0);
+
+  const pillTree = createRenderer().render(
+    React.createElement(PillItem, {
+      ...surfaceProps,
+      workspaceId: "ws-9",
+      agentId: "agent-99",
+      openPopover: (Content: (props: Record<string, unknown>) => ReactElement | null) => {
+        capturedPopover = Content;
+      },
+    }),
+  );
+  assert.ok(layoutCalls.length > 0 && layoutCalls.every((id) => id === "ws-9"));
+  assert.deepEqual(g.__paseoClientTestHarness.subscriptionInputs, [{ agentId: "agent-99" }]);
+  const callCountBeforePopover = g.__paseoClientTestHarness.subscriptionCalls!.length;
+  assert.ok(callCountBeforePopover > 0);
+  const pillNode = findAll(pillTree, (n) => n.type === "ComposerPill")[0]!;
+  assert.equal(pillNode.props.icon, "Network");
+  assert.equal(pillNode.props.label, "Swarm · 1/1");
+  assert.equal(pillNode.props.title, "SDK 0.22 Swarm");
+  assert.equal("children" in pillNode.props, false);
+  assert.equal("tone" in pillNode.props, false);
+  (pillNode.props.onPress as () => void)();
+  assert.equal(typeof capturedPopover, "function");
+
+  const popoverRenderer = createRenderer();
+  let popoverTree = popoverRenderer.render(
+    React.createElement(capturedPopover!, {
+      ...surfaceProps,
+      workspaceId: "ws-9",
+      agentId: "agent-99",
+      close: () => {
+        popoverClosed++;
+      },
+      openScreen: () => {},
+    }),
+  );
+  assert.equal(g.__paseoClientTestHarness.subscriptionCalls!.length, callCountBeforePopover);
+  assert.ok(textContent(popoverTree).includes("Wired"));
+  // Pushing a live update through the single parent subscription refreshes the open popover.
+  g.__paseoClientTestHarness.lastSubscriptionOnEvent?.({
+    status: "active",
+    snapshot: {
+      ...activeEvent.snapshot,
+      board: [{ seq: 2, agent: "integrator", text: "Live update in popover", time: "2026-12-21T03:02:00Z" }],
+      totalBoardCount: 2,
+    },
+  });
+  popoverTree = popoverRenderer.render(
+    React.createElement(capturedPopover!, {
+      ...surfaceProps,
+      workspaceId: "ws-9",
+      agentId: "agent-99",
+      close: () => {
+        popoverClosed++;
+      },
+      openScreen: () => {},
+    }),
+  );
+  assert.ok(textContent(popoverTree).includes("Live update in popover"));
+  assert.equal(g.__paseoClientTestHarness.subscriptionCalls!.length, callCountBeforePopover);
+  const openBoardBtn = findAll(popoverTree, (n) => n.type === "Pressable")[0]!;
+  (openBoardBtn.props.onPress as () => void)();
+  assert.deepEqual(openCalls, [
+    {
+      target: { panelId: "swarm-board", params: { agentId: "agent-99" } },
+      options: { placement: { type: "beside" } },
+    },
+  ]);
+  assert.equal(popoverClosed, 1);
+
+  // Foreign providers skip mounting/subscribing when useAgentHook reports another provider.
+  for (const foreignProvider of [
+    "pi",
+    { provider: "codex" },
+  ]) {
+    g.__paseoClientTestHarness = {
+      locale: "en",
+      toasts: [],
+      subscriptionInputs: [],
+      subscriptionCalls: [],
+      subscriptionEvent: activeEvent,
+      settingsState: g.__paseoClientTestHarness.settingsState,
+    };
+    const ForeignPill = createSwarmPillItem({
+      contract: swarmWatch,
+      panelId: "swarm-board",
+      ComposerPillComponent: (props: Record<string, unknown>) =>
+        React.createElement("ComposerPill", props),
+      useAgentHook: (_ref, selector) =>
+        typeof foreignProvider === "string"
+          ? foreignProvider
+          : selector
+            ? selector(foreignProvider)
+            : foreignProvider,
+    });
+    const tree = createRenderer().render(
+      React.createElement(ForeignPill, { ...surfaceProps, workspaceId: "ws-f", agentId: "agent-foreign" }),
+    );
+    assert.equal(tree.length, 0);
+    assert.equal(g.__paseoClientTestHarness.subscriptionCalls!.length, 0);
+  }
+
+  // Owned providers (default, custom prefix) and unknown/null snapshot still subscribe normally.
+  for (const agentValue of [
+    "better-paseo-antigravity",
+    "better-paseo-antigravity-custom",
+    null,
+  ]) {
+    g.__paseoClientTestHarness = {
+      locale: "en",
+      toasts: [],
+      subscriptionInputs: [],
+      subscriptionCalls: [],
+      subscriptionEvent: activeEvent,
+      settingsState: g.__paseoClientTestHarness.settingsState,
+    };
+    const OwnedPill = createSwarmPillItem({
+      contract: swarmWatch,
+      panelId: "swarm-board",
+      ComposerPillComponent: (props: Record<string, unknown>) =>
+        React.createElement("ComposerPill", props),
+      useAgentHook: () => agentValue,
+    });
+    const tree = createRenderer().render(
+      React.createElement(OwnedPill, {
+        ...surfaceProps,
+        workspaceId: "ws-o",
+        agentId: "agent-owned",
+        openPopover: () => {},
+      }),
+    );
+    assert.equal(findAll(tree, (n) => n.type === "ComposerPill").length, 1);
+    assert.ok(g.__paseoClientTestHarness.subscriptionCalls!.length > 0);
+  }
 });

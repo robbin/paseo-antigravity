@@ -2,8 +2,9 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
-export const DEFAULT_PROVIDER_ID = "better-paseo-antigravity";
-export const CUSTOM_PREFIX = DEFAULT_PROVIDER_ID + "-";
+import { CUSTOM_PREFIX, DEFAULT_PROVIDER_ID } from "../shared/provider-id";
+
+export { CUSTOM_PREFIX, DEFAULT_PROVIDER_ID };
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

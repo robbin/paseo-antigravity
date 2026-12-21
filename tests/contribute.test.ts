@@ -20,6 +20,7 @@ import {
   USAGE_QUOTA_DEFAULTS,
   type usageQuotaSettingsSchema,
 } from "../shared/settings.ts";
+import { swarmWatch } from "../shared/swarm.ts";
 
 test("registers configured providers with shared settings and owner-scoped usage", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "antigravity-home-"));
@@ -38,6 +39,7 @@ test("registers configured providers with shared settings and owner-scoped usage
   const providers: ProviderRegistration[] = [];
   const usageSources: UsageSourceRegistration[] = [];
   const registeredSettings: SettingsDefinition[] = [];
+  const handledContracts: unknown[] = [];
   let unsubscribed = 0;
   let emitUsageState:
     | ((state: PluginSettingsState<typeof usageQuotaSettingsSchema>) => void)
@@ -77,13 +79,18 @@ test("registers configured providers with shared settings and owner-scoped usage
       registerUsageSource(registration: UsageSourceRegistration) {
         usageSources.push(registration);
       },
+      handle(contract: unknown, handler: unknown) {
+        assert.equal(typeof handler, "function");
+        handledContracts.push(contract);
+      },
     },
     {
       get(target, key) {
         assert.ok(
           key === "registerProvider" ||
             key === "registerSettings" ||
-            key === "registerUsageSource",
+            key === "registerUsageSource" ||
+            key === "handle",
           `unexpected plugin contribution: ${String(key)}`,
         );
         return Reflect.get(target, key);
@@ -101,6 +108,7 @@ test("registers configured providers with shared settings and owner-scoped usage
       { id: "local-activity", scope: "host", version: 1 },
     ],
   );
+  assert.deepEqual(handledContracts, [swarmWatch]);
 
   assert.equal(providers.length, 1 + ids.length);
   const registration = providers[0]!;

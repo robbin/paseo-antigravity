@@ -234,7 +234,8 @@ Costs and limits:
 
 ## Local activity monitor (opt-in)
 
-- **Off by default** in **Settings → Plugins → Better Paseo Antigravity** (`local-activity`). When enabled, the plugin performs strictly read-only observation of local Antigravity `transcript.jsonl` and `swarm/` files for sessions owned by this plugin to project `invoke_subagent` and `/swarm` workers as native Paseo `session.subsession` entries (with `define_subagent` `SystemPrompt` redaction and worktree `cwd` propagation). No native subagents are disabled or rerouted, and turning the toggle off stops active observers immediately.
+- **Off by default** in **Settings → Plugins → Better Paseo Antigravity** (`local-activity`). When enabled, the plugin performs strictly read-only observation of local Antigravity `transcript.jsonl` and `swarm/` files for sessions owned by this plugin to project `invoke_subagent` and `/swarm` workers as native Paseo `session.subsession` entries (with `define_subagent` `SystemPrompt` redaction and worktree `cwd` propagation) and power the optional Swarm Board agent panel and composer status pill via `antigravity.swarm.watch`. No native subagents are disabled or rerouted, and turning the toggle off stops active observers immediately.
+- The composer pill skips subscribing on tabs owned by other providers (via feature-detected `useAgent`) and shares a single subscription with its popover; the server backs off foreign providers (`10s`) and refreshes cached targets periodically (`5s`).
 
 ## Development
 
