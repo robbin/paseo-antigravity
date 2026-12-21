@@ -8,19 +8,26 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
 import {
+  LOCAL_ACTIVITY_DEFAULTS,
   MAX_CONTINUATIONS_MAX,
   MAX_CONTINUATIONS_MIN,
   STALL_RECOVERY_DEFAULTS,
   STALL_TIMEOUT_SECONDS_MAX,
   STALL_TIMEOUT_SECONDS_MIN,
+  localActivitySettings,
+  localActivitySettingsSchema,
   parseMaxContinuations,
   parseStallTimeoutSeconds,
   stallRecoverySettings,
   stallRecoverySettingsSchema,
+  type LocalActivitySettings,
   type StallRecoverySettings,
 } from "../shared/settings.ts";
 import {
+  createLocalActivitySettingsStore,
   createRecoverySettingsStore,
+  type LocalActivitySettingsHandle,
+  type LocalActivitySettingsState,
   type StallRecoverySettingsHandle,
   type StallRecoverySettingsState,
 } from "../server/settings-store.ts";
@@ -610,4 +617,148 @@ test("provider applies live host settings: toggle on, custom timeout and retry c
   assert.equal(trace.filter((r) => r.method === "session/prompt").length, 3);
   assert.equal(trace.filter((r) => r.method === "session/cancel").length, 3);
   assert.ok(trace.some((r) => r.text?.includes("over 0.12s")));
+});
+
+function createMockLocalActivityHandle(initial: LocalActivitySettingsState) {
+  let state = initial;
+  const listeners = new Set<(next: LocalActivitySettingsState) => void | Promise<void>>();
+  let unsubscribed = 0;
+  let readDelay: Promise<void> | undefined;
+  let failRead = false;
+  let throwOnUnsubscribe = false;
+  let onReadStarted: (() => void) | undefined;
+
+  const handle: LocalActivitySettingsHandle = {
+    async read() {
+      const snapshot = state;
+      onReadStarted?.();
+      if (readDelay) await readDelay;
+      if (failRead) throw new Error("read failure");
+      return snapshot;
+    },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        unsubscribed++;
+        listeners.delete(listener);
+        if (throwOnUnsubscribe) throw new Error("unsubscribe failure");
+      };
+    },
+  };
+
+  return {
+    handle,
+    emit(next: LocalActivitySettingsState) {
+      state = next;
+      for (const listener of [...listeners]) void listener(next);
+    },
+    setReadDelay(p: Promise<void>) {
+      readDelay = p;
+    },
+    waitReadStarted() {
+      return new Promise<void>((resolve) => {
+        onReadStarted = resolve;
+      });
+    },
+    setFailRead(flag: boolean) {
+      failRead = flag;
+    },
+    setThrowOnUnsubscribe(flag: boolean) {
+      throwOnUnsubscribe = flag;
+    },
+    get unsubscribed() {
+      return unsubscribed;
+    },
+  };
+}
+
+test("localActivitySettings schema defaults to disabled and rejects non-booleans", () => {
+  assert.equal(localActivitySettings.id, "local-activity");
+  assert.equal(localActivitySettings.scope, "host");
+  assert.equal(localActivitySettings.version, 1);
+  assert.deepEqual(LOCAL_ACTIVITY_DEFAULTS, { enabled: false });
+  assert.deepEqual(localActivitySettingsSchema.parse({}), { enabled: false });
+  assert.deepEqual(localActivitySettingsSchema.parse({ enabled: true }), { enabled: true });
+  assert.throws(() => localActivitySettingsSchema.parse({ enabled: "yes" }));
+});
+
+test("createLocalActivitySettingsStore handles defaults, subscribe race, invalid fail-safe, error isolation, and dispose", async () => {
+  let releaseRead!: () => void;
+  const readGate = new Promise<void>((resolve) => {
+    releaseRead = resolve;
+  });
+  const mock = createMockLocalActivityHandle({
+    status: "ready",
+    revision: "rev-old",
+    values: { enabled: false },
+  });
+  mock.setReadDelay(readGate);
+  const readStarted = mock.waitReadStarted();
+
+  const store = createLocalActivitySettingsStore(mock.handle);
+  assert.deepEqual(store.get(), { enabled: false });
+
+  const seen: LocalActivitySettings[] = [];
+  const offThrowing = store.onChange(() => {
+    throw new Error("subscriber boom");
+  });
+  const offSeen = store.onChange((next) => seen.push(next));
+
+  await readStarted;
+  // Newer update via subscribe wins over stale in-flight read.
+  mock.emit({ status: "ready", revision: "rev-new", values: { enabled: true } });
+  releaseRead();
+  assert.deepEqual(await store.ready(), { enabled: true });
+  assert.deepEqual(store.get(), { enabled: true });
+  assert.deepEqual(seen, [{ enabled: true }]);
+
+  // Duplicate identical update does not notify again.
+  mock.emit({ status: "ready", revision: "rev-dup", values: { enabled: true } });
+  assert.equal(seen.length, 1);
+
+  // Disabling notifies normally despite throwing sibling listener.
+  mock.emit({ status: "ready", revision: "rev-off", values: { enabled: false } });
+  assert.deepEqual(seen, [{ enabled: true }, { enabled: false }]);
+
+  // Re-enable then invalid update fails safe to disabled.
+  mock.emit({ status: "ready", revision: "rev-on", values: { enabled: true } });
+  mock.emit({ status: "invalid", revision: "rev-bad", error: "corrupt json" });
+  assert.deepEqual(store.get(), { enabled: false });
+  assert.deepEqual(seen, [{ enabled: true }, { enabled: false }, { enabled: true }, { enabled: false }]);
+
+  offThrowing();
+  offSeen();
+
+  // Dispose isolates unsubscribe errors, ignores subsequent updates/onChange, and is idempotent.
+  mock.setThrowOnUnsubscribe(true);
+  store.dispose();
+  store.dispose();
+  assert.equal(mock.unsubscribed, 1);
+  const offAfterDispose = store.onChange(() => {
+    throw new Error("should never run");
+  });
+  offAfterDispose();
+  mock.emit({ status: "ready", revision: "rev-after", values: { enabled: true } });
+  assert.deepEqual(store.get(), { enabled: false });
+
+  // Invalid initial read resolves to enabled: false.
+  const invalidMock = createMockLocalActivityHandle({
+    status: "invalid",
+    revision: "bad-1",
+    error: "invalid schema",
+  });
+  const invalidStore = createLocalActivitySettingsStore(invalidMock.handle);
+  assert.deepEqual(await invalidStore.ready(), { enabled: false });
+  invalidStore.dispose();
+
+  // Initial read failure keeps default enabled: false.
+  const errorMock = createMockLocalActivityHandle({
+    status: "ready",
+    revision: "rev-1",
+    values: { enabled: true },
+  });
+  errorMock.setFailRead(true);
+  const errorStore = createLocalActivitySettingsStore(errorMock.handle);
+  assert.deepEqual(await errorStore.ready(), { enabled: false });
+  errorStore.dispose();
 });

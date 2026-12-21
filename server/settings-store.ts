@@ -1,10 +1,13 @@
 import type { PluginSettings, PluginSettingsState } from "@getpaseo/plugin/server";
 import {
+  LOCAL_ACTIVITY_DEFAULTS,
   MCP_LAZY_PROXY_DEFAULTS,
   STALL_RECOVERY_DEFAULTS,
+  type LocalActivitySettings,
   type McpLazyProxySettings,
   type StallRecoverySettings,
   type UsageQuotaSettings,
+  type localActivitySettingsSchema,
   type mcpLazyProxySettingsSchema,
   type stallRecoverySettingsSchema,
   type usageQuotaSettingsSchema,
@@ -14,6 +17,8 @@ export type StallRecoverySettingsHandle = PluginSettings<typeof stallRecoverySet
 export type StallRecoverySettingsState = PluginSettingsState<typeof stallRecoverySettingsSchema>;
 export type UsageQuotaSettingsHandle = PluginSettings<typeof usageQuotaSettingsSchema>;
 export type UsageQuotaSettingsState = PluginSettingsState<typeof usageQuotaSettingsSchema>;
+export type LocalActivitySettingsHandle = PluginSettings<typeof localActivitySettingsSchema>;
+export type LocalActivitySettingsState = PluginSettingsState<typeof localActivitySettingsSchema>;
 
 export type McpLazyProxySettingsHandle = PluginSettings<typeof mcpLazyProxySettingsSchema>;
 export type McpLazyProxySettingsState = PluginSettingsState<typeof mcpLazyProxySettingsSchema>;
@@ -27,6 +32,13 @@ export interface RecoverySettingsStore {
   get(): StallRecoverySettings;
   ready(): Promise<StallRecoverySettings>;
   onChange(listener: (values: StallRecoverySettings) => void): () => void;
+  dispose(): void;
+}
+
+export interface LocalActivitySettingsStore {
+  get(): LocalActivitySettings;
+  ready(): Promise<LocalActivitySettings>;
+  onChange(listener: (values: LocalActivitySettings) => void): () => void;
   dispose(): void;
 }
 
@@ -272,6 +284,76 @@ export function createUsageSettingsStore(
     },
     refresh() {
       return readFromHandle().then(() => current);
+    },
+    onChange(listener) {
+      if (disposed) return () => {};
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      listeners.clear();
+      try {
+        void unsubscribe();
+      } catch {
+        // Ignore cleanup failures during plugin teardown.
+      }
+    },
+  };
+}
+
+export function createLocalActivitySettingsStore(
+  handle: LocalActivitySettingsHandle,
+): LocalActivitySettingsStore {
+  let current: LocalActivitySettings = { ...LOCAL_ACTIVITY_DEFAULTS };
+  let disposed = false;
+  let receivedUpdate = false;
+  const listeners = new Set<(values: LocalActivitySettings) => void>();
+
+  const notify = (next: LocalActivitySettings) => {
+    for (const listener of [...listeners]) {
+      try {
+        listener(next);
+      } catch {
+        // Isolate subscriber errors so one consumer cannot break others.
+      }
+    }
+  };
+
+  const applyState = (state: LocalActivitySettingsState) => {
+    // Fail safe when the persisted settings file is invalid.
+    const next: LocalActivitySettings =
+      state.status === "ready" ? { enabled: state.values.enabled } : { enabled: false };
+    if (current.enabled === next.enabled) return;
+    current = next;
+    notify(current);
+  };
+
+  const unsubscribe = handle.subscribe((state) => {
+    if (disposed) return;
+    receivedUpdate = true;
+    applyState(state);
+  });
+
+  const initialRead = Promise.resolve()
+    .then(() => handle.read())
+    .then((state) => {
+      if (!disposed && !receivedUpdate) {
+        applyState(state);
+      }
+      return current;
+    })
+    .catch(() => current);
+
+  return {
+    get() {
+      return current;
+    },
+    ready() {
+      return initialRead;
     },
     onChange(listener) {
       if (disposed) return () => {};

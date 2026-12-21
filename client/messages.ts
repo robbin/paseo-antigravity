@@ -67,6 +67,14 @@ export const messages = defineTranslations({
         "Stored on the selected daemon host. Only the Paseo MCP server that Paseo itself injects is proxied; other MCP servers pass through unchanged. Every proxied call is still approved one at a time and shown with its real tool name and arguments, and a call through tool_call never offers a lasting approval. Reaching a deferred tool costs an extra tool_search round trip. Compatible with the native lazy loader in agy >= 1.5.26 through double-wrapper unwrapping, but still adds that extra round trip; usually leave it off on those versions.",
       mcpErrName: "\"{{name}}\" is not a valid tool name. Use letters, digits, underscores, dots and hyphens, up to 128 characters.",
       mcpErrCount: "At most {{max}} tools can be listed directly.",
+      localActivitySectionTitle: "Local activity monitor",
+      localActivityEnableLabel: "Watch local swarm and teamwork activity",
+      localActivityEnableHint:
+        "Off by default. Read-only monitoring of local Antigravity swarm state and teamwork subagent transcripts for sessions owned by this plugin to show native Paseo subsessions.",
+      localActivityEnabledToast: "Local activity monitoring enabled.",
+      localActivityDisabledToast: "Local activity monitoring disabled.",
+      localActivityFooterNote:
+        "Stored on the selected daemon host and applied live. Turning this off hides swarm and subagent activity until re-enabled.",
     },
     "zh-CN": {
       screenTitle: "设置",
@@ -131,6 +139,14 @@ export const messages = defineTranslations({
         "配置保存在当前守护进程主机。只代理 Paseo 自己注入的 Paseo MCP 服务器，其他 MCP 服务器原样透传。每次经代理的调用仍会逐次审批，并显示真实的工具名和参数；经 tool_call 的调用不提供长期授权选项。访问延迟工具会多一次 tool_search 往返。已兼容 agy >= 1.5.26 原生延迟加载的双层解包，但仍会增加这一次往返；使用这些版本通常保持关闭即可。",
       mcpErrName: "“{{name}}”不是有效的工具名，只能使用字母、数字、下划线、点和连字符，最多 128 个字符。",
       mcpErrCount: "最多只能直接列出 {{max}} 个工具。",
+      localActivitySectionTitle: "本地协作活动监控",
+      localActivityEnableLabel: "监控本地 Swarm 与子代理活动",
+      localActivityEnableHint:
+        "默认关闭。只读监控本插件会话对应的本地 Antigravity Swarm 状态与协作子代理日志，用于在 Paseo 中展示原生子会话。",
+      localActivityEnabledToast: "已开启本地协作活动监控。",
+      localActivityDisabledToast: "已关闭本地协作活动监控。",
+      localActivityFooterNote:
+        "配置保存在当前守护进程主机并实时生效。关闭后将隐藏 Swarm 与协作子代理活动，重新开启后恢复。",
     },
   },
 });

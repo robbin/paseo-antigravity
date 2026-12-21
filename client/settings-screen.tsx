@@ -28,9 +28,11 @@ import {
   type McpLazyProxySettings,
   type ParseIntResult,
   type StallRecoverySettings,
+  type localActivitySettingsSchema,
   type mcpLazyProxySettingsSchema,
   type stallRecoverySettingsSchema,
   type usageQuotaSettingsSchema,
+  localActivitySettings,
   mcpLazyProxySettings,
   parseDirectTools,
   parseMaxContinuations,
@@ -907,15 +909,145 @@ function McpProxySection({ settings, ...props }: McpProxySectionProps) {
   );
 }
 
+interface LocalActivitySectionProps extends PluginSurfaceProps {
+  settings: SettingsState<typeof localActivitySettingsSchema>;
+}
+
+function LocalActivitySection({ theme, layout, settings }: LocalActivitySectionProps) {
+  const { t, locale } = useTranslation(messages);
+  const toast = useToast();
+
+  const footerStyle = useMemo(
+    () => ({
+      color: theme.colors.foregroundMuted,
+      fontSize: 12,
+      lineHeight: 18,
+    }),
+    [theme.colors.foregroundMuted],
+  );
+
+  if (settings.status === "loading") {
+    return (
+      <SettingsSection title={t("localActivitySectionTitle")}>
+        <Loading />
+      </SettingsSection>
+    );
+  }
+
+  if (settings.status === "error") {
+    return (
+      <SettingsSection title={t("localActivitySectionTitle")}>
+        <SettingsCard>
+          <SettingsAction
+            label={t("loadErrorTitle")}
+            hint={settings.error}
+            actionLabel={t("reloadButton")}
+            disabled={settings.saving}
+            onPress={() => void settings.reload()}
+          />
+        </SettingsCard>
+      </SettingsSection>
+    );
+  }
+
+  if (settings.status === "invalid") {
+    const handleResetDefaults = async () => {
+      const ok = await settings.reset();
+      if (ok) {
+        toast.show(t("resetDefaultsToast"), { variant: "success" });
+      }
+    };
+    return (
+      <View style={{ gap: layout.compact ? 12 : 16 }}>
+        <SettingsSection title={t("localActivitySectionTitle")}>
+          <SettingsCard>
+            <SettingsAction
+              label={t("invalidTitle")}
+              hint={`${t("invalidHint")} (${settings.error})`}
+              actionLabel={t("resetDefaultsButton")}
+              disabled={settings.saving}
+              onPress={() => void handleResetDefaults()}
+            />
+            <SettingsAction
+              label={t("reloadSavedLabel")}
+              hint={t("reloadSavedHint")}
+              actionLabel={t("reloadButton")}
+              disabled={settings.saving}
+              onPress={() => void settings.reload()}
+            />
+          </SettingsCard>
+        </SettingsSection>
+        {settings.saveError ? (
+          <SaveErrorBanner
+            theme={theme}
+            layout={layout}
+            locale={locale}
+            title={t("resetErrorTitle")}
+            error={settings.saveError}
+            reloadLabel={t("reloadButton")}
+            disabled={settings.saving}
+            onReload={() => void settings.reload()}
+          />
+        ) : null}
+      </View>
+    );
+  }
+
+  const handleToggleEnabled = async (nextEnabled: boolean) => {
+    const ok = await settings.save({ enabled: nextEnabled }, settings.revision);
+    if (ok) {
+      toast.show(
+        nextEnabled ? t("localActivityEnabledToast") : t("localActivityDisabledToast"),
+        { variant: "success" },
+      );
+    }
+  };
+
+  return (
+    <View style={{ gap: layout.compact ? 12 : 16 }}>
+      <SettingsSection title={t("localActivitySectionTitle")}>
+        <SettingsCard>
+          <SettingsSwitch
+            label={t("localActivityEnableLabel")}
+            hint={t("localActivityEnableHint")}
+            value={settings.values.enabled}
+            disabled={settings.saving}
+            onValueChange={(next) => void handleToggleEnabled(next)}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      {settings.saveError ? (
+        <SaveErrorBanner
+          theme={theme}
+          layout={layout}
+          locale={locale}
+          title={t("saveErrorTitle")}
+          error={settings.saveError}
+          reloadLabel={t("reloadButton")}
+          disabled={settings.saving}
+          onReload={() => void settings.reload()}
+        />
+      ) : null}
+
+      <Text accessibilityLanguage={locale} style={footerStyle}>
+        {t("localActivityFooterNote")}
+      </Text>
+    </View>
+  );
+}
+
 export function PluginSettingsScreen(props: PluginSurfaceProps) {
   const usageSettings = useSettings(usageQuotaSettings);
   const recoverySettings = useSettings(stallRecoverySettings);
   const mcpProxySettings = useSettings(mcpLazyProxySettings);
+  const activitySettings = useSettings(localActivitySettings);
 
   if (
     usageSettings.status === "loading" &&
     recoverySettings.status === "loading" &&
-    mcpProxySettings.status === "loading"
+    mcpProxySettings.status === "loading" &&
+    activitySettings.status === "loading"
   ) {
     return <Loading />;
   }
@@ -925,6 +1057,7 @@ export function PluginSettingsScreen(props: PluginSurfaceProps) {
       <UsageQuotaSection {...props} settings={usageSettings} />
       <StallRecoverySection {...props} settings={recoverySettings} />
       <McpProxySection {...props} settings={mcpProxySettings} />
+      <LocalActivitySection {...props} settings={activitySettings} />
     </View>
   );
 }

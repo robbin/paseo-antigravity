@@ -232,6 +232,10 @@ Costs and limits:
 - `agy` reserves `toolSummary`: it adds that field beside every tool's arguments, never sends it to the tool, and Paseo hides it. The proxy also strips a top-level `toolSummary` from `tool_call.arguments` (not from nested objects), so a proxied call delivers exactly what a direct call of that tool would, and exactly what the approval card shows. A Paseo tool that needs an argument of that name cannot receive it through `agy` either way.
 - See [VALIDATION.md](./VALIDATION.md) for the test matrix and verification notes.
 
+## Local activity monitor (opt-in)
+
+- **Off by default** in **Settings → Plugins → Better Paseo Antigravity** (`local-activity`). When enabled, the plugin performs strictly read-only observation of local Antigravity `transcript.jsonl` and `swarm/` files for sessions owned by this plugin to project `invoke_subagent` and `/swarm` workers as native Paseo `session.subsession` entries (with `define_subagent` `SystemPrompt` redaction and worktree `cwd` propagation). No native subagents are disabled or rerouted, and turning the toggle off stops active observers immediately.
+
 ## Development
 
 ```bash

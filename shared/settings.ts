@@ -18,6 +18,23 @@ export const usageQuotaSettings = defineSettings({
   schema: usageQuotaSettingsSchema,
 });
 
+export const LOCAL_ACTIVITY_DEFAULTS = {
+  enabled: false,
+} as const;
+
+export const localActivitySettingsSchema = z.object({
+  enabled: z.boolean().default(LOCAL_ACTIVITY_DEFAULTS.enabled),
+});
+
+export type LocalActivitySettings = z.output<typeof localActivitySettingsSchema>;
+
+export const localActivitySettings = defineSettings({
+  id: "local-activity",
+  scope: "host",
+  version: 1,
+  schema: localActivitySettingsSchema,
+});
+
 export const STALL_RECOVERY_DEFAULTS = {
   enabled: false,
   stallTimeoutSeconds: 300,

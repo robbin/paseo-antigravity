@@ -25,12 +25,18 @@ import { Recovery, type RecoveryConfig, type RecoveryOptions } from "./recovery"
 import { STALL_RECOVERY_DEFAULTS } from "../shared/settings";
 import {
   createRecoverySettingsStore,
+  type LocalActivitySettingsStore,
   type McpProxySettingsStore,
   type RecoverySettingsStore,
   type StallRecoverySettingsHandle,
 } from "./settings-store";
 import { createMcpProxy, MetaToolCollision, paseoUpstream, type McpProxy } from "./mcp-proxy";
 import { ambiguousServer } from "./mcp-tools";
+import {
+  createAntigravityActivityObserver,
+  type ActivityObserver,
+  type ActivityObserverEvent,
+} from "./subagents";
 
 // Capture diagnostics per request object so reused IDs cannot inherit old failures.
 interface RequestState {
@@ -43,6 +49,14 @@ interface RequestState {
   /** The session's Paseo MCP proxy, until the transport that owns its lifetime exists. */
   proxy?: McpProxy;
   proxyOwned?: boolean;
+  history?: "replay" | "skip";
+  wrap?: readonly [string, ...string[]];
+}
+interface SessionActivityState {
+  parentOpened: boolean;
+  closed: boolean;
+  observer?: ActivityObserver;
+  buffered: ActivityObserverEvent[];
 }
 /** How a session's proxy start ended: the proxy, or why the session opens without one. */
 interface ProxyStart {
@@ -67,6 +81,8 @@ export function provider(
     settingsStore?: RecoverySettingsStore;
     // Opt-in Paseo MCP lazy proxy. Absent or disabled leaves session.open untouched.
     mcpProxyStore?: McpProxySettingsStore;
+    // Opt-in read-only local transcript and swarm subsession observer (off by default).
+    localActivityStore?: LocalActivitySettingsStore;
     // Explicit dependency injection for a proxy that cannot start, never a daemon setting.
     createMcpProxy?: typeof createMcpProxy;
     // Test-only time scale override for converting stallTimeoutSeconds to ms.
@@ -205,19 +221,34 @@ export function provider(
         return proxy.close();
       };
       const mcpProxyStore = testOptions.mcpProxyStore;
-      // The store reads as off until loaded, so a slow or stuck first read only delays the
-      // proxy; it must not hold up the provider.
-      if (mcpProxyStore) {
+      const localActivityStore = testOptions.localActivityStore;
+      const waitStoreReady = async (target: { ready(): Promise<unknown> } | undefined) => {
+        if (!target) return;
         let timer: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
-          mcpProxyStore.ready(),
+          target.ready(),
           new Promise<void>((resolve) => {
             timer = setTimeout(resolve, 2000);
             timer.unref();
           }),
         ]);
         clearTimeout(timer);
-      }
+      };
+      // Stores read their defaults until loaded, so a slow or stuck first read only delays
+      // startup briefly; it must not hold up the provider.
+      await waitStoreReady(mcpProxyStore);
+      await waitStoreReady(localActivityStore);
+      const activities = new Map<string, SessionActivityState>();
+      const pendingReady = new Set<string>();
+      const stopSessionActivity = (sessionId: string) => {
+        pendingReady.delete(sessionId);
+        const activity = activities.get(sessionId);
+        if (!activity) return;
+        activities.delete(sessionId);
+        activity.closed = true;
+        activity.buffered.length = 0;
+        void activity.observer?.onClose();
+      };
       // While a session's open waits for its proxy to listen, later requests for that
       // session wait too, so they reach the SDK in the order they were sent.
       const opening = new Map<string, Promise<void>>();
@@ -289,8 +320,14 @@ export function provider(
         for (const t of transports.values()) t.watch.syncRecovery(now);
         recovery.onConfigChange();
       });
+      const offLocalActivity = localActivityStore?.onChange((values) => {
+        for (const activity of activities.values()) {
+          activity.observer?.setEnabled(values.enabled);
+        }
+      });
       const cleanupSettings = () => {
         offSettings?.();
+        offLocalActivity?.();
         if (ownsStore) store?.dispose();
       };
       const mcpProxyNotice = (sessionId: string, title: string) => emit({ type: "session.notice",
@@ -341,6 +378,15 @@ export function provider(
       // that transport identity, not just a host ID that can be reopened.
       const transformer: typeof vendor = {
         ...vendor,
+        toolCall(call, context) {
+          const mapped = vendor.toolCall ? vendor.toolCall(call, context) : call;
+          const origin = scope.getStore()?.transport;
+          const current = transports.get(context.sessionId);
+          if (!origin || origin === current) {
+            activities.get(context.sessionId)?.observer?.onToolCall(mapped);
+          }
+          return mapped;
+        },
         toolCallTimeline(call, context) {
           const result = vendor.toolCallTimeline(call, context);
           const transport = scope.getStore()?.transport;
@@ -446,6 +492,12 @@ export function provider(
         await Promise.allSettled([...owned].map((t) => t.close()));
         throw e;
       }
+      const capabilities =
+        request.capabilities.includes("session.subsession") &&
+        !core.capabilities.includes("session.subsession")
+          ? [...core.capabilities, "session.subsession"]
+          : core.capabilities;
+      const subsessionEnabled = capabilities.includes("session.subsession");
       const cancel = async (input: Cancel) => {
         if (!core.capabilities.includes("request.cancel")) return;
         const original = requests.get(input.requestId);
@@ -467,6 +519,9 @@ export function provider(
           ? transports.get(e.sessionId)?.watch.turn?.stopReason : undefined;
         const requestFailure = e.type === "request.failed"
           ? requests.get(e.requestId)?.failure : undefined;
+        const openRequest = e.type === "session.opened" && e.restoration === "core" && !e.parentSessionId
+          ? ((typeof e.requestId === "string" ? requests.get(e.requestId) : undefined) ?? scope.getStore()?.request)
+          : undefined;
         if ((e.type === "request.completed" || e.type === "request.failed" ||
             e.type === "catalog" || e.type === "sessions" || e.type === "session.ready") &&
             typeof e.requestId === "string") {
@@ -486,8 +541,10 @@ export function provider(
         }
         if (e.type === "session.prompt_result")
           forgetReplacement(e.sessionId, e.clientMessageId);
-        if (e.type === "session.closed" || e.type === "session.runtime_failed")
+        if (e.type === "session.closed" || e.type === "session.runtime_failed") {
+          stopSessionActivity(e.sessionId);
           replacements.delete(e.sessionId);
+        }
         // Paseo validates the import directory before sending session.open.
         if (e.type === "sessions")
           e = {
@@ -515,36 +572,94 @@ export function provider(
           transports.delete(e.sessionId);
           failures.delete(e.sessionId);
         }
+        if (
+          e.type === "session.opened" &&
+          !e.parentSessionId &&
+          subsessionEnabled &&
+          !e.capabilities.includes("session.subsession")
+        ) {
+          e = { ...e, capabilities: [...e.capabilities, "session.subsession"] };
+        }
+        let openedActivity: { sessionId: string; activity: SessionActivityState } | undefined;
+        if (e.type === "session.opened" && e.restoration === "core" && !e.parentSessionId) {
+          const history = openRequest?.history ?? "skip";
+          const wrap = openRequest?.wrap;
+          const transport = transports.get(e.sessionId);
+          const persistenceData = e.persistence?.data;
+          const persistedId =
+            persistenceData &&
+            typeof persistenceData === "object" &&
+            !Array.isArray(persistenceData) &&
+            typeof persistenceData.sessionId === "string"
+              ? persistenceData.sessionId
+              : undefined;
+          const nativeSessionId = transport?.watch.sdkNativeSessionId ?? persistedId;
+          stopSessionActivity(e.sessionId);
+          const activity: SessionActivityState = {
+            parentOpened: false,
+            closed: false,
+            buffered: [],
+          };
+          activities.set(e.sessionId, activity);
+          openedActivity = { sessionId: e.sessionId, activity };
+          if (subsessionEnabled && nativeSessionId) {
+            const sessionId = e.sessionId;
+            activity.observer = createAntigravityActivityObserver(
+              {
+                sessionId,
+                nativeSessionId,
+                cwd: e.cwd,
+                launch,
+                wrap,
+                history,
+                emit(obsEvent) {
+                  if (closed || activities.get(sessionId) !== activity || activity.closed) return;
+                  if (!activity.parentOpened) {
+                    activity.buffered.push(obsEvent);
+                    return;
+                  }
+                  emit(obsEvent as ProviderEvent);
+                },
+              },
+              {
+                enabled: () => (localActivityStore ? localActivityStore.get().enabled : false),
+              },
+            );
+          }
+        }
         if (e.type === "session.turn") {
           const watch = transports.get(e.sessionId)?.watch;
           if (e.state === "started") watch?.startTurn(e.turnId);
-          else if (watch?.turn?.turnId === e.turnId) {
-            const t = watch.turn;
-            // A successor can retire a deferred turn without wire cancel. Read
-            // the queue at settlement, not when callers enqueue against an old turn.
-            t.replaced ||= (replacements.get(e.sessionId)?.size ?? 0) > 0;
-            const metadata = turnMetadata(t);
-            console.log("[antigravity:turn-end]", JSON.stringify({ sessionId: e.sessionId,
-              state: e.state, ...metadata, endedAt: Date.now() }));
-            const silentCompact =
-              t.stopReason === "end_turn" &&
-              t.errorCode === undefined &&
-              (t.bareCompact === true || (t.bareCompact === undefined && t.compacted));
-            const empty = !t.text && !t.results && !t.todo && !silentCompact;
-            if (e.state === "completed" && !metadata.canceled && !t.replaced &&
-                (empty || watch.hasUnansweredTools()))
-              emit({
-                type: "session.notice",
-                sessionId: e.sessionId,
-                notice: {
-                  id: empty ? "antigravity-empty" : "antigravity-tool-only",
-                  severity: empty ? "warning" : "info",
-                  title: empty
-                    ? "Turn ended without returning text or tool results. Check the official CLI for errors; the message was not resent."
-                    : `Turn ended after foreground tools ${t.failed ? "failed" : "completed"} without returning a follow-up reply; the message was not resent.`,
-                },
-              });
-            watch.endTurn(e.turnId, e.state);
+          else {
+            activities.get(e.sessionId)?.observer?.onTurnEnd({ turnId: e.turnId, state: e.state });
+            if (watch?.turn?.turnId === e.turnId) {
+              const t = watch.turn;
+              // A successor can retire a deferred turn without wire cancel. Read
+              // the queue at settlement, not when callers enqueue against an old turn.
+              t.replaced ||= (replacements.get(e.sessionId)?.size ?? 0) > 0;
+              const metadata = turnMetadata(t);
+              console.log("[antigravity:turn-end]", JSON.stringify({ sessionId: e.sessionId,
+                state: e.state, ...metadata, endedAt: Date.now() }));
+              const silentCompact =
+                t.stopReason === "end_turn" &&
+                t.errorCode === undefined &&
+                (t.bareCompact === true || (t.bareCompact === undefined && t.compacted));
+              const empty = !t.text && !t.results && !t.todo && !silentCompact;
+              if (e.state === "completed" && !metadata.canceled && !t.replaced &&
+                  (empty || watch.hasUnansweredTools()))
+                emit({
+                  type: "session.notice",
+                  sessionId: e.sessionId,
+                  notice: {
+                    id: empty ? "antigravity-empty" : "antigravity-tool-only",
+                    severity: empty ? "warning" : "info",
+                    title: empty
+                      ? "Turn ended without returning text or tool results. Check the official CLI for errors; the message was not resent."
+                      : `Turn ended after foreground tools ${t.failed ? "failed" : "completed"} without returning a follow-up reply; the message was not resent.`,
+                  },
+                });
+              watch.endTurn(e.turnId, e.state);
+            }
           }
         }
         if (e.type === "timeline.item" && e.item.type === "tool_call") {
@@ -558,10 +673,31 @@ export function provider(
           }
         }
         if (!recovery.event(e, wireStopReason)) emit(e);
+        if (
+          openedActivity &&
+          !closed &&
+          activities.get(openedActivity.sessionId) === openedActivity.activity &&
+          !openedActivity.activity.closed
+        ) {
+          openedActivity.activity.parentOpened = true;
+          const buffered = openedActivity.activity.buffered.splice(0);
+          for (const childEvent of buffered) emit(childEvent as ProviderEvent);
+          if (pendingReady.delete(openedActivity.sessionId)) {
+            void openedActivity.activity.observer?.onReady();
+          }
+        }
+        if (e.type === "session.ready") {
+          const activity = activities.get(e.sessionId);
+          if (activity?.parentOpened && !activity.closed) {
+            void activity.observer?.onReady();
+          } else {
+            pendingReady.add(e.sessionId);
+          }
+        }
       });
       const connection = {
         version: core.version,
-        capabilities: core.capabilities,
+        capabilities,
         onEvent(l: (e: ProviderEvent) => void) {
           listeners.add(l);
           return () => {
@@ -603,7 +739,13 @@ export function provider(
           const reservation: RequestState = {
             type: input.type,
             sessionId: "sessionId" in input ? input.sessionId : undefined,
-            ...(input.type === "session.open" ? { open: target ? "proxied" as const : "plain" as const } : {}),
+            ...(input.type === "session.open"
+              ? {
+                  open: target ? "proxied" as const : "plain" as const,
+                  history: input.history,
+                  wrap: (input.config as { wrap?: readonly [string, ...string[]] }).wrap,
+                }
+              : {}),
           };
           // Capture identity before dispatch. Admission is async but immediate;
           // its rejection rolls back only this provisional Stop token. Request
@@ -705,6 +847,8 @@ export function provider(
         close() {
           return (connectionClosing ??= (async () => {
             closed = true;
+            for (const sessionId of [...activities.keys()]) stopSessionActivity(sessionId);
+            pendingReady.clear();
             cleanupSettings();
             recovery.close();
             off();

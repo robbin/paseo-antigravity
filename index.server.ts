@@ -1,6 +1,12 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { mcpLazyProxySettings, stallRecoverySettings, usageQuotaSettings } from "./shared/settings";
 import {
+  localActivitySettings,
+  mcpLazyProxySettings,
+  stallRecoverySettings,
+  usageQuotaSettings,
+} from "./shared/settings";
+import {
+  createLocalActivitySettingsStore,
   createMcpProxySettingsStore,
   createRecoverySettingsStore,
   createUsageSettingsStore,
@@ -13,12 +19,16 @@ export default function contribute(server: PluginServerContext) {
   const settingsStore = createRecoverySettingsStore(server.registerSettings(stallRecoverySettings));
   const usageSettingsStore = createUsageSettingsStore(server.registerSettings(usageQuotaSettings));
   const mcpProxyStore = createMcpProxySettingsStore(server.registerSettings(mcpLazyProxySettings));
+  const localActivityStore = createLocalActivitySettingsStore(
+    server.registerSettings(localActivitySettings),
+  );
   const usages: Usage[] = [];
 
   function register(id?: string) {
     const registration = provider({
       settingsStore,
       mcpProxyStore,
+      localActivityStore,
       ...(id && {
         id,
         label: `Better Paseo Antigravity (${id.slice(CUSTOM_PREFIX.length)})`,
@@ -41,5 +51,6 @@ export default function contribute(server: PluginServerContext) {
     settingsStore.dispose();
     usageSettingsStore.dispose();
     mcpProxyStore.dispose();
+    localActivityStore.dispose();
   };
 }
