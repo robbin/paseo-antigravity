@@ -3,7 +3,7 @@ import { isOwnedProviderId } from "../shared/provider-id";
 import type { SwarmWatchEvent } from "../shared/swarm";
 import type { SessionRegistry } from "./session-registry";
 import { isSafeSessionId } from "./subagent-transcript";
-import { readSwarmBoardState } from "./swarm-state";
+import { readSwarmBoardState, type SwarmStateCache } from "./swarm-state";
 
 export { isOwnedProviderId };
 
@@ -113,7 +113,7 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
     let target: ResolvedSwarmTarget | null = null;
     let lastResolvedAt = 0;
     let revision = deps.registry.revision;
-    let cache = {};
+    let cache: SwarmStateCache = {};
     let hasSnapshot = false;
     let lastSerialized: string | undefined;
     const reset = () => {
@@ -224,7 +224,9 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
         if (!current()) continue;
         // Stage cache changes privately. Even a non-cooperative delayed read
         // cannot change the next generation's cache or snapshot deduplication.
-        const staged = { ...cache };
+        const staged: SwarmStateCache = cache.children
+          ? { ...cache, children: new Map(cache.children) }
+          : { ...cache };
         let snapshot;
         try {
           snapshot = await untilAborted(activeSignal, readState(target.appDataDir, target.nativeSessionId, {

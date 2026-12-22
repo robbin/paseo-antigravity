@@ -408,3 +408,113 @@ test("provider emits subagent and swarm worker subsessions after parent open, re
     .filter((e) => "sessionId" in e && (e.sessionId === subagentId || e.sessionId === workerId || e.sessionId === worker2Id || e.sessionId === "live-child"));
   assert.deepEqual(afterCloseChild, []);
 });
+
+test("provider delays initial subagent session.opened past session.ready, cancels on early close, and flushes on first prompt", async (t) => {
+  const root = makeTempRoot("provider-subagent-delay-");
+  const script = createFixtureScript(root);
+  const appDataDir = path.join(root, "app-data");
+  const rootBrainDir = path.join(appDataDir, "brain", "native-root", ".system_generated");
+  const swarmDir = path.join(rootBrainDir, "swarm");
+  const workerId = "worker-delay-1111-2222-3333-444444444444";
+  mkdirSync(swarmDir, { recursive: true });
+  writeFileSync(
+    path.join(swarmDir, "members.json"),
+    JSON.stringify({
+      title: "Delay Swarm",
+      members: {
+        builder: { conversation_id: workerId, role: "author", phase: "working", killed: false },
+      },
+    }),
+  );
+  // Registered first so LIFO closes provider connections before removing root on Windows.
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const openAndWaitReady = async (
+    delayMs: number,
+    sessionId: string,
+    requestId: string,
+  ) => {
+    const { store: localActivityStore } = createFakeLocalActivityStore(true);
+    const conn = await provider({
+      checkVersion: async () => "1.6.1",
+      localActivityStore,
+      subagentReadyDelayMs: delayMs,
+    }).connect({
+      versions: [1],
+      capabilities: ["prompt.message", "session.persistence", "session.subsession"],
+      launch: {
+        command: process.execPath,
+        args: [script],
+        env: { PATH: process.env.PATH ?? "", ANTIGRAVITY_HOME: root },
+      },
+    });
+    const events: ProviderEvent[] = [];
+    conn.onEvent((event) => events.push(event));
+    await conn.send({
+      type: "session.open",
+      requestId,
+      sessionId,
+      history: "replay",
+      persistence: { version: 1, data: { sessionId: "native-root" } },
+      config: { cwd: root, env: { ANTIGRAVITY_HOME: appDataDir }, settings: {}, mcpServers: {}, persist: true },
+    });
+    await waitFor(events, (e) => e.type === "session.ready" && e.sessionId === sessionId);
+    return {
+      conn,
+      events,
+      close: async () => {
+        await conn.close();
+        localActivityStore.dispose();
+      },
+    };
+  };
+
+  // 1) Delayed emission fires after subagentReadyDelayMs, not immediately upon session.ready.
+  {
+    const session = await openAndWaitReady(80, "s-delay", "open-delay-1");
+    t.after(session.close);
+    await sleep(25);
+    assert.equal(
+      session.events.some((e) => e.type === "session.opened" && e.sessionId === workerId),
+      false,
+    );
+    await waitFor(session.events, (e) => e.type === "session.opened" && e.sessionId === workerId);
+    await session.close();
+  }
+
+  // 2) Early session.close before settle delay cancels the timer so child session.opened never fires.
+  {
+    const session = await openAndWaitReady(120, "s-cancel", "open-delay-2");
+    t.after(session.close);
+    await session.conn.send({ type: "session.close", requestId: "close-cancel", sessionId: "s-cancel" });
+    await waitFor(session.events, (e) => e.type === "session.closed" && e.sessionId === "s-cancel");
+    await sleep(180);
+    assert.equal(
+      session.events.some((e) => e.type === "session.opened" && e.sessionId === workerId),
+      false,
+    );
+    await session.close();
+  }
+
+  // 3) Sending session.prompt while readyTimer is pending flushes readiness immediately.
+  {
+    const session = await openAndWaitReady(2000, "s-flush", "open-delay-3");
+    t.after(session.close);
+    await session.conn.send({
+      type: "session.prompt",
+      sessionId: "s-flush",
+      prompt: {
+        clientMessageId: "flush-msg",
+        delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: "Hello" }] },
+      },
+    });
+    await waitFor(
+      session.events,
+      (e) => e.type === "session.opened" && e.sessionId === workerId,
+      0,
+      1000,
+    );
+    await session.close();
+  }
+});

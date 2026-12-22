@@ -1347,29 +1347,125 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
     }),
   );
   assert.ok(textContent(pillTree).includes("Second update"));
-  const openBtn = findAll(pillTree, (n) => n.type === "Pressable")[1]!;
+  const scrollViews = findAll(pillTree, (n) => n.type === "ScrollView");
+  assert.equal(scrollViews.length, 1);
+  const insideScrollPressables = findAll(scrollViews[0]!.children, (n) => n.type === "Pressable");
+  assert.ok(insideScrollPressables.length >= 2);
+  // Clicking a member row or board post card inside ScrollView opens the board.
+  (insideScrollPressables[0]!.props.onPress as () => void)();
+  (insideScrollPressables.at(-1)!.props.onPress as () => void)();
+  assert.equal(opened, 2);
+  // Pinned "Open Swarm Board" button lives outside ScrollView.
+  const openBtn = findAll(pillTree, (n) => n.type === "Pressable").find((n) =>
+    textContent(n.children).includes("Open Swarm Board"),
+  )!;
+  assert.ok(openBtn);
+  assert.equal(insideScrollPressables.includes(openBtn), false);
   (openBtn.props.onPress as () => void)();
-  assert.equal(opened, 1);
+  assert.equal(opened, 3);
 
-  // Subagents-only pill shows Agents · 1/1
-  const subOnlyTree = createRenderer().render(
+  // Coordinator-only idle swarm hides stale pill; coordinator working stays visible.
+  assert.equal(
+    createRenderer().render(
+      React.createElement(SwarmPillView, {
+        theme: surfaceProps.theme,
+        layout: surfaceProps.layout,
+        event: {
+          status: "active",
+          snapshot: {
+            members: [
+              { name: "coordinator", conversationId: "c0", role: "coordinator", phase: "waiting", killed: false },
+              { name: "w1", conversationId: "c1", role: "author", phase: "killed", killed: true },
+            ],
+            board: [],
+            totalBoardCount: 0,
+            boardTruncated: false,
+            subagents: [],
+            updatedAt: "2026-12-21T03:00:00Z",
+          },
+        },
+      }),
+    ).length,
+    0,
+  );
+  const coordWorkingTree = createRenderer().render(
     React.createElement(SwarmPillView, {
       theme: surfaceProps.theme,
       layout: surfaceProps.layout,
       event: {
         status: "active",
         snapshot: {
-          members: [],
+          members: [
+            { name: "coordinator", conversationId: "c0", role: "coordinator", phase: "working", killed: false },
+          ],
           board: [],
           totalBoardCount: 0,
           boardTruncated: false,
-          subagents: [{ conversationId: "sub1", status: "running" }],
+          subagents: [],
           updatedAt: "2026-12-21T03:00:00Z",
         },
       },
     }),
   );
+  assert.ok(textContent(coordWorkingTree).includes("Swarm · 1/1"));
+
+  // Coordinator-only idle swarm with active subagent falls through to Agents · 1/1 and shows subagent in popover.
+  const subFallbackRenderer = createRenderer();
+  let subFallbackOpened = 0;
+  let subOnlyTree = subFallbackRenderer.render(
+    React.createElement(SwarmPillView, {
+      theme: surfaceProps.theme,
+      layout: surfaceProps.layout,
+      event: {
+        status: "active",
+        snapshot: {
+          members: [
+            { name: "coordinator", conversationId: "c0", role: "coordinator", phase: "waiting", killed: false },
+          ],
+          board: [],
+          totalBoardCount: 0,
+          boardTruncated: false,
+          subagents: [{ conversationId: "sub1", role: "Scout", status: "running" }],
+          updatedAt: "2026-12-21T03:00:00Z",
+        },
+      },
+      onOpenBoard: () => {
+        subFallbackOpened++;
+      },
+    }),
+  );
   assert.ok(textContent(subOnlyTree).includes("Agents · 1/1"));
+  (findAll(subOnlyTree, (n) => n.type === "Pressable")[0]!.props.onPress as () => void)();
+  subOnlyTree = subFallbackRenderer.render(
+    React.createElement(SwarmPillView, {
+      theme: surfaceProps.theme,
+      layout: surfaceProps.layout,
+      event: {
+        status: "active",
+        snapshot: {
+          members: [
+            { name: "coordinator", conversationId: "c0", role: "coordinator", phase: "waiting", killed: false },
+          ],
+          board: [],
+          totalBoardCount: 0,
+          boardTruncated: false,
+          subagents: [{ conversationId: "sub1", role: "Scout", status: "running" }],
+          updatedAt: "2026-12-21T03:00:00Z",
+        },
+      },
+      onOpenBoard: () => {
+        subFallbackOpened++;
+      },
+    }),
+  );
+  const subPopText = textContent(subOnlyTree);
+  assert.ok(subPopText.includes("Scout"));
+  assert.ok(!subPopText.includes("coordinator"));
+  const subRow = findAll(subOnlyTree, (n) => n.type === "Pressable").find((n) =>
+    textContent(n.children).includes("Scout"),
+  )!;
+  (subRow.props.onPress as () => void)();
+  assert.equal(subFallbackOpened, 1);
 });
 
 test("SwarmBoardPanel and SwarmPillItem match 0.22.0 subscription, layout, ComposerPill, and popover contracts", async () => {
@@ -1521,7 +1617,15 @@ test("SwarmBoardPanel and SwarmPillItem match 0.22.0 subscription, layout, Compo
   );
   assert.ok(textContent(popoverTree).includes("Live update in popover"));
   assert.equal(g.__paseoClientTestHarness.subscriptionCalls!.length, callCountBeforePopover);
-  const openBoardBtn = findAll(popoverTree, (n) => n.type === "Pressable")[0]!;
+  const popoverScroll = findAll(popoverTree, (n) => n.type === "ScrollView");
+  assert.equal(popoverScroll.length, 1);
+  const popoverRoot = findAll(popoverTree, (n) => n.type === "View")[0]!;
+  assert.deepEqual(popoverRoot.props.style, { flex: 1, minHeight: 0 });
+  const openBoardBtn = findAll(popoverTree, (n) => n.type === "Pressable").find((n) =>
+    textContent(n.children).includes("Open Swarm Board"),
+  )!;
+  assert.ok(openBoardBtn);
+  assert.equal(findAll(popoverScroll[0]!.children, (n) => n.type === "Pressable").includes(openBoardBtn), false);
   (openBoardBtn.props.onPress as () => void)();
   assert.deepEqual(openCalls, [
     {

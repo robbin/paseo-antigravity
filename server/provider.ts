@@ -60,12 +60,19 @@ interface RequestState {
   replayCalls?: Map<string, AcpToolCallSnapshot>;
   wrap?: readonly [string, ...string[]];
 }
+// Defer initial local subagent projection briefly past `session.ready` so Paseo's
+// `registerSession` finishes awaiting DB/state setup and calls `subscribeToSession`
+// before child `session.opened` descriptors are emitted.
+const DEFAULT_SUBAGENT_READY_DELAY_MS = 500;
+
 interface SessionActivityState {
   parentOpened: boolean;
+  readyEmitted: boolean;
   closed: boolean;
   observer?: ActivityObserver;
   buffered: ActivityObserverEvent[];
   linkedCalls: Map<string, ProviderToolCallDetail>;
+  readyTimer?: ReturnType<typeof setTimeout>;
 }
 /** How a session's proxy start ended: the proxy, or why the session opens without one. */
 interface ProxyStart {
@@ -99,6 +106,7 @@ export function provider(
     stallMsFromSeconds?: (seconds: number) => number;
     closeTimeoutMs?: number;
     statusTimeoutMs?: number;
+    subagentReadyDelayMs?: number;
     // Explicit dependency injection for mock executables, never a daemon setting.
     checkVersion?: typeof checkCliVersion;
     runAcpProvider?: typeof runAcpProvider;
@@ -250,17 +258,48 @@ export function provider(
       // Stores read their defaults until loaded, so a slow or stuck first read only delays
       // startup briefly; it must not hold up the provider.
       await Promise.all([waitStoreReady(mcpProxyStore), waitStoreReady(localActivityStore)]);
+      const readyDelayMs = Math.max(0, testOptions.subagentReadyDelayMs ?? DEFAULT_SUBAGENT_READY_DELAY_MS);
       const activities = new Map<string, SessionActivityState>();
       const pendingReady = new Set<string>();
       const stopSessionActivity = (sessionId: string) => {
         const activity = activities.get(sessionId);
         if (!activity) return;
+        if (activity.readyTimer !== undefined) {
+          clearTimeout(activity.readyTimer);
+          activity.readyTimer = undefined;
+        }
         // onClose synchronously cancels reads and forwards child terminal events.
         void activity.observer?.onClose();
         sessionRegistry?.unregister(sessionId, id);
         activities.delete(sessionId);
         activity.closed = true;
         activity.buffered.length = 0;
+      };
+      const markActivityReady = (sessionId: string, activity: SessionActivityState) => {
+        if (closed || activities.get(sessionId) !== activity || activity.closed) return;
+        if (activity.readyTimer !== undefined) {
+          clearTimeout(activity.readyTimer);
+          activity.readyTimer = undefined;
+        }
+        if (activity.readyEmitted) return;
+        activity.readyEmitted = true;
+        const buffered = activity.buffered.splice(0);
+        for (const childEvent of buffered) emit(childEvent as ProviderEvent);
+        void activity.observer?.onReady();
+      };
+      const scheduleActivityReady = (sessionId: string, activity: SessionActivityState) => {
+        if (closed || activities.get(sessionId) !== activity || activity.closed) return;
+        if (activity.readyEmitted || activity.readyTimer !== undefined) return;
+        if (readyDelayMs === 0) {
+          markActivityReady(sessionId, activity);
+          return;
+        }
+        const timer = setTimeout(() => {
+          if (activity.readyTimer === timer) activity.readyTimer = undefined;
+          markActivityReady(sessionId, activity);
+        }, readyDelayMs);
+        timer.unref?.();
+        activity.readyTimer = timer;
       };
       // While a session's open waits for its proxy to listen, later requests for that
       // session wait too, so they reach the SDK in the order they were sent.
@@ -634,6 +673,7 @@ export function provider(
           stopSessionActivity(e.sessionId);
           const activity: SessionActivityState = {
             parentOpened: false,
+            readyEmitted: false,
             closed: false,
             buffered: [],
             linkedCalls: new Map(),
@@ -660,7 +700,7 @@ export function provider(
                       obsEvent.item.type === "tool_call" && obsEvent.item.detail.type === "sub_agent") {
                     activity.linkedCalls.set(obsEvent.item.callId, obsEvent.item.detail);
                   }
-                  if (!activity.parentOpened) {
+                  if (!activity.readyEmitted) {
                     activity.buffered.push(obsEvent);
                     return;
                   }
@@ -735,16 +775,14 @@ export function provider(
           !openedActivity.activity.closed
         ) {
           openedActivity.activity.parentOpened = true;
-          const buffered = openedActivity.activity.buffered.splice(0);
-          for (const childEvent of buffered) emit(childEvent as ProviderEvent);
           if (pendingReady.delete(openedActivity.sessionId)) {
-            void openedActivity.activity.observer?.onReady();
+            scheduleActivityReady(openedActivity.sessionId, openedActivity.activity);
           }
         }
         if (e.type === "session.ready") {
           const activity = activities.get(e.sessionId);
           if (activity?.parentOpened && !activity.closed) {
-            void activity.observer?.onReady();
+            scheduleActivityReady(e.sessionId, activity);
           } else {
             pendingReady.add(e.sessionId);
           }
@@ -791,6 +829,12 @@ export function provider(
           if (input.type === "catalog" && input.cwd !== undefined && !isAbsolute(input.cwd))
             return Promise.reject(new Error(invalidCatalogCwd));
           if (!automatic) recovery.userInput(input);
+          if (input.type === "session.prompt") {
+            const readyActivity = activities.get(input.sessionId);
+            if (readyActivity?.readyTimer !== undefined) {
+              markActivityReady(input.sessionId, readyActivity);
+            }
+          }
           if (
             !automatic &&
             input.type === "session.prompt" &&
